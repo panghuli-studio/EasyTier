@@ -208,7 +208,16 @@ impl PeerCenterBase {
                             failures = 0;
                             delay
                         }
-                        CenterWait::Completed(Err(_)) | CenterWait::TimedOut => {
+                        CenterWait::Completed(Err(error)) => {
+                            tracing::error!(?center_peer, ?error, "periodic center job failed");
+                            failures = failures.saturating_add(1);
+                            retry_delay_ms(latency_first, failures)
+                        }
+                        CenterWait::TimedOut => {
+                            tracing::warn!(
+                                ?center_peer,
+                                "periodic center job exceeded its deadline"
+                            );
                             failures = failures.saturating_add(1);
                             retry_delay_ms(latency_first, failures)
                         }
