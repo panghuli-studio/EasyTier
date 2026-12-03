@@ -21,3 +21,11 @@ cp target/debug/easytier-core target/debug/easytier-cli target/quality-image/
 docker build -f .github/panghuli/Dockerfile.lab -t easytier-quality:local target/quality-image
 python3 .github/panghuli/quality-lab.py easytier-quality:local
 ```
+
+## Measured control-traffic overhead
+
+On Linux arm64 (Docker Desktop Linux 7.0.14), compare upstream v2.7.1 optimized image `sha256:24248ca25f55f97fde509af450124b31decd44421403518350c6f4109fb139ef` with optimized fork commit `76469a0`. Both groups have three fully connected UDP nodes, latency-first enabled, no STUN or business traffic. After 35 seconds of warmup, measure each node's `eth0` transmit-byte counter over three consecutive 60-second monotonic-clock windows. CLI inspection is outside the counted windows.
+
+Observed per-node/window ranges: upstream **62.26–85.56 B/s**, fork **755.73–1100.80 B/s**. The elected center had the highest fork traffic. These numbers include all interface traffic; they do not isolate protocol headers or establish scaling behavior. Raw peer IDs, routes, image IDs, byte counters and times are retained in the deployment research package as `round2/pr1-overhead-with-center.json`.
+
+Effective latency-first center calls use a 1000 ms RPC deadline, an outer 1500 ms bound including lock acquisition, and 1/2/4-second capped error backoff. A center change is checked every 250 ms during both a call and backoff. These are scheduling bounds in the local task, not an end-to-end convergence SLA. Default-mode and foreign-network schedules are unchanged.
