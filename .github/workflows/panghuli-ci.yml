@@ -45,7 +45,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -54,10 +54,10 @@ jobs:
           rustflags: -C link-arg=-fuse-ld=mold
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p easytier --bin easytier-core --bin easytier-cli
+      - run: cargo build --release --locked -p easytier --bin easytier-core --bin easytier-cli
       - run: |
           mkdir -p target/quality-image
-          cp target/debug/easytier-core target/debug/easytier-cli target/quality-image/
+          cp target/release/easytier-core target/release/easytier-cli target/quality-image/
           strip target/quality-image/*
           docker build -f .github/panghuli/Dockerfile.lab -t easytier-quality:ci target/quality-image
           sudo modprobe tun

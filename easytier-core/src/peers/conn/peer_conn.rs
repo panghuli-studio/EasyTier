@@ -475,7 +475,7 @@ impl PeerConn {
 
     fn max_ping_interval(&self) -> Duration {
         // A relayed route can leave its direct alternative idle while its quality changes.
-        if self.context.flags().latency_first {
+        if self.context.packet_policy().latency_first {
             return Duration::from_secs(1);
         }
         match self.origin {
@@ -1646,7 +1646,9 @@ mod tests {
 
     #[tokio::test]
     async fn latency_first_keeps_idle_route_candidates_fresh() {
-        for latency_first in [false, true] {
+        for (latency_first, p2p_only) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             for origin in [
                 PeerConnectionOrigin::Manual,
                 PeerConnectionOrigin::Direct,
@@ -1658,6 +1660,7 @@ mod tests {
                 let (tunnel, _remote) = create_ring_tunnel_pair();
                 let flags = easytier_proto::common::Flags {
                     latency_first,
+                    p2p_only,
                     ..Default::default()
                 };
                 let context = NoopPeerContext::default().with_flags(flags);
@@ -1671,7 +1674,9 @@ mod tests {
                 assert_eq!(
                     conn.max_ping_interval(),
                     Duration::from_secs(
-                        if latency_first || matches!(origin, PeerConnectionOrigin::TcpHolePunch) {
+                        if (latency_first && !p2p_only)
+                            || matches!(origin, PeerConnectionOrigin::TcpHolePunch)
+                        {
                             1
                         } else {
                             32

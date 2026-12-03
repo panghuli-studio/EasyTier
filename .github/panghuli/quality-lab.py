@@ -10,12 +10,12 @@ image = sys.argv[1]
 prefix = "et-quality-" + secrets.token_hex(4)
 network = prefix + "-net"
 nodes = {name: prefix + "-" + name for name in ["a", "b", "hub"]}
-toolbox = "gravitl/netclient:v1.8.0"
+toolbox = "gravitl/netclient:v1.8.0@sha256:7fe0cf6ea150f7a850d123d986822dc55826a258d58365091f290a380a344816"
 events = []
 
 
-def run(*args):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=20)
+def run(*args, timeout=20):
+    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(result.stderr)
     return result.stdout
@@ -31,7 +31,12 @@ def tool(node, *args):
 def wait_route(target):
     start = time.monotonic()
     while time.monotonic() - start < 30:
-        rows = json.loads(run("docker", "exec", nodes["a"], "easytier-cli", "-o", "json", "route"))
+        try:
+            rows = json.loads(run("docker", "exec", nodes["a"], "easytier-cli", "-o", "json", "route"))
+        except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
+            events.append({"elapsed": round(time.monotonic() - start, 3), "not_ready": str(error)})
+            time.sleep(1)
+            continue
         route = next((row for row in rows if row["hostname"] == nodes["b"]), None)
         events.append({"elapsed": round(time.monotonic() - start, 3), "route": route})
         if route and route["next_hop_hostname_lat_first"] == target:
@@ -48,8 +53,12 @@ def ping():
     return output
 
 
+# Dependency preparation is outside the route convergence deadline.
+run("docker", "pull", toolbox, timeout=300)
+run("docker", "image", "inspect", image)
+
 try:
-    run("docker", "network", "create", "--internal", "--subnet", "172.29.237.0/24", network)
+    run("docker", "network", "create", "--label", "panghuli.lab=" + prefix, "--internal", "--subnet", "172.29.237.0/24", network)
     secret = secrets.token_hex(24)
     for name, address, overlay in [
         ("hub", "172.29.237.23", "fd12:8123:b00::1/64"),
@@ -60,7 +69,7 @@ try:
         if name == "a":
             peers.append("udp://172.29.237.22:11010")
         run(
-            "docker", "run", "-d", "--name", nodes[name], "--network", network,
+            "docker", "run", "-d", "--label", "panghuli.lab=" + prefix, "--name", nodes[name], "--network", network,
             "--ip", address, "--device", "/dev/net/tun", "--cap-add", "NET_ADMIN",
             image, "--network-name", prefix, "--network-secret", secret,
             "--ipv6", overlay, "--hostname", nodes[name], "--dev-name", "et0",
