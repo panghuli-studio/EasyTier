@@ -35,7 +35,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
       - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs
-      - run: cargo test --locked -p easytier-core --lib peers::
+      - run: 'cargo test --locked -p easytier-core --lib peers::'
       - run: cargo clippy --locked -p easytier-core --lib
 
   native:
