@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -38,6 +38,9 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn network_name(&self) -> String;
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    fn quality_first(&self) -> bool {
+        false
+    }
     fn latency_first(&self) -> bool {
         false
     }
@@ -468,6 +471,9 @@ impl PeerCenterInstance {
 
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
         struct RouteCostCalculatorImpl {
+            quality_first: bool,
+            observed: HashMap<(PeerId, PeerId), (u64, Instant)>,
+            last_quality_update: Instant,
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
 
             global_peer_map_clone: GlobalPeerMap,
@@ -482,7 +488,23 @@ impl PeerCenterInstance {
                     .map
                     .get(&src)
                     .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
-                    .map(|info| info.latency_ms)
+                    .map(|info| {
+                        if self.quality_first {
+                            match info.route_cost {
+                                Some(cost)
+                                    if self.observed.get(&(src, dst)).is_some_and(|(_, at)| {
+                                        at.elapsed() <= Duration::from_secs(6)
+                                    }) =>
+                                {
+                                    cost.max(1)
+                                }
+                                Some(_) => crate::peers::conn::link_quality::UNKNOWN_COST,
+                                None => info.latency_ms,
+                            }
+                        } else {
+                            info.latency_ms
+                        }
+                    })
             }
         }
 
@@ -497,6 +519,23 @@ impl PeerCenterInstance {
             fn begin_update(&mut self) {
                 let global_peer_map = self.global_peer_map.read().unwrap();
                 self.global_peer_map_clone = global_peer_map.clone();
+                if self.quality_first {
+                    let mut current = HashMap::new();
+                    for (src, peer) in &global_peer_map.map {
+                        for (dst, info) in &peer.direct_peers {
+                            if let Some(sequence) = info.quality_sequence {
+                                let previous = self.observed.get(&(*src, *dst)).copied();
+                                let at = match previous {
+                                    Some((old, at)) if old == sequence => at,
+                                    _ => Instant::now(),
+                                };
+                                current.insert((*src, *dst), (sequence, at));
+                            }
+                        }
+                    }
+                    self.observed = current;
+                    self.last_quality_update = Instant::now();
+                }
             }
 
             fn end_update(&mut self) {
@@ -506,10 +545,15 @@ impl PeerCenterInstance {
 
             fn need_update(&self) -> bool {
                 self.last_update_time.load() < self.global_peer_map_update_time.load()
+                    || (self.quality_first
+                        && self.last_quality_update.elapsed() >= Duration::from_secs(1))
             }
         }
 
         Box::new(RouteCostCalculatorImpl {
+            quality_first: self.peer_mgr.quality_first(),
+            observed: HashMap::new(),
+            last_quality_update: Instant::now(),
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_clone: GlobalPeerMap::default(),
             last_update_time: AtomicCell::new(
@@ -579,5 +623,97 @@ mod scheduling_tests {
             BaseController::default().timeout_ms
         );
         assert_eq!(retry_delay_ms(false, 20), 3000);
+    }
+}
+
+#[cfg(test)]
+mod quality_cost_tests {
+    use super::*;
+    use crate::proto::peer_rpc::DirectConnectedPeerInfo;
+
+    struct Manager(bool);
+    #[async_trait::async_trait]
+    impl PeerCenterPeerManagerTrait for Manager {
+        fn quality_first(&self) -> bool {
+            self.0
+        }
+        async fn list_peers(&self) -> PeerInfoForGlobalMap {
+            Default::default()
+        }
+        fn my_peer_id(&self) -> PeerId {
+            1
+        }
+        fn network_name(&self) -> String {
+            "test".into()
+        }
+        fn get_rpc_mgr(&self) -> Weak<PeerRpcManager> {
+            Weak::new()
+        }
+        async fn list_routes(&self) -> Vec<CoreRoute> {
+            vec![]
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_cost_preserves_rtt_falls_back_for_old_nodes_and_expires() {
+        let instance = PeerCenterInstance::new(Arc::new(Manager(true)));
+        instance.global_peer_map.write().unwrap().map.insert(
+            1,
+            PeerInfoForGlobalMap {
+                direct_peers: [
+                    (
+                        2,
+                        DirectConnectedPeerInfo {
+                            latency_ms: 1,
+                            route_cost: Some(700),
+                            quality_sequence: Some(20),
+                        },
+                    ),
+                    (
+                        3,
+                        DirectConnectedPeerInfo {
+                            latency_ms: 50,
+                            route_cost: None,
+                            quality_sequence: None,
+                        },
+                    ),
+                ]
+                .into(),
+            },
+        );
+        let mut calculator = instance.get_cost_calculator();
+        calculator.begin_update();
+        assert_eq!(calculator.calculate_cost(1, 2), 700);
+        assert_eq!(calculator.calculate_cost(1, 3), 50);
+        assert_eq!(
+            instance.global_peer_map.read().unwrap().map[&1].direct_peers[&2].latency_ms,
+            1
+        );
+        crate::foundation::time::sleep(Duration::from_millis(6100)).await;
+        assert!(calculator.need_update());
+        calculator.begin_update();
+        assert_eq!(
+            calculator.calculate_cost(1, 2),
+            crate::peers::conn::link_quality::UNKNOWN_COST
+        );
+        instance
+            .global_peer_map
+            .write()
+            .unwrap()
+            .map
+            .get_mut(&1)
+            .unwrap()
+            .direct_peers
+            .get_mut(&2)
+            .unwrap()
+            .quality_sequence = Some(21);
+        calculator.begin_update();
+        assert_eq!(calculator.calculate_cost(1, 2), 700);
+
+        let legacy = PeerCenterInstance::new(Arc::new(Manager(false)));
+        *legacy.global_peer_map.write().unwrap() = instance.global_peer_map.read().unwrap().clone();
+        let mut calculator = legacy.get_cost_calculator();
+        calculator.begin_update();
+        assert_eq!(calculator.calculate_cost(1, 2), 1);
     }
 }

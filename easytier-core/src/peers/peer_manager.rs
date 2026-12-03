@@ -1919,6 +1919,9 @@ impl PeerManagerCore {
 
 #[async_trait::async_trait]
 impl PeerCenterPeerManagerTrait for PeerManagerCore {
+    fn quality_first(&self) -> bool {
+        self.context.flags().quality_first && !self.context.flags().p2p_only
+    }
     fn latency_first(&self) -> bool {
         self.context.packet_policy().latency_first
     }
@@ -2606,7 +2609,7 @@ impl PeerOutboundPacketRouter {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.context.packet_policy().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)

@@ -124,6 +124,7 @@ impl PingIntervalController {
 }
 
 pub struct PeerConnPinger {
+    pub(super) quality: Option<Arc<parking_lot::Mutex<super::link_quality::LinkQuality>>>,
     pub(super) fast_ping: Arc<AtomicBool>,
     my_peer_id: PeerId,
     peer_id: PeerId,
@@ -163,6 +164,7 @@ impl PeerConnPinger {
         max_interval: Duration,
     ) -> Self {
         Self {
+            quality: None,
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
             peer_id,
@@ -297,6 +299,13 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
+            if let Some(quality) = &self.quality {
+                let rtt = match &ret {
+                    Ok(PingResponse::Pong(lat)) => Some(*lat as u64),
+                    _ => None,
+                };
+                quality.lock().record(Instant::now(), rtt);
+            }
             if let Ok(response) = &ret {
                 // A liveness echo proves reachability, not prompt delivery of a
                 // queued packet. Only a matching Pong supplies an RTT sample.

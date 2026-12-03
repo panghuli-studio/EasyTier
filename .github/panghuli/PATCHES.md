@@ -5,6 +5,7 @@ Base: upstream `v2.7.1` (`0d9c52b169dc2112687ddefcf571cd01d383193c`, prerelease)
 | Patch | Reason | Fork PR | Upstream | Status |
 |---|---|---|---|---|
 | Keep latency-first measurements and cost distribution fresh | Idle direct alternatives and unchanged peer sets otherwise retain stale costs | [#1](https://github.com/panghuli-studio/EasyTier/pull/1) | No upstream submission; this changes the latency-first sampling policy | Fork only |
+| Opt-in loss-aware route and connection costs | Successful low RTT must not conceal failed probes | Pending draft PR | [#1687](https://github.com/EasyTier/EasyTier/issues/1687) | Fork only; see [QUALITY.md](QUALITY.md) |
 | Focused native CI and a three-node IPv6 route-quality regression | Verify actual relay forwarding and recovery on Linux amd64 and arm64 | [#1](https://github.com/panghuli-studio/EasyTier/pull/1) | Not applicable | Fork only |
 
 Foreign networks keep the upstream default sampling schedule; the parent network does not opt tenants into this policy. `p2p_only` disables latency-first sampling as it disables latency-first forwarding.
