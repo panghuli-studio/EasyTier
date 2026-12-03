@@ -112,6 +112,7 @@ pub struct NodeSnapshot {
 }
 
 struct RpcTransport {
+    context: ArcPeerContext,
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
 
@@ -128,9 +129,11 @@ impl RpcTransport {
         peers: Weak<PeerMap>,
         encryptor: Arc<dyn Encryptor>,
         is_secure_mode_enabled: bool,
+        context: ArcPeerContext,
     ) -> Arc<Self> {
         let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
         Arc::new(Self {
+            context,
             my_peer_id,
             peers,
             packet_recv: Mutex::new(peer_rpc_tspt_recv),
@@ -156,6 +159,15 @@ impl PeerRpcManagerTransport for RpcTransport {
             .peers
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
+        if self.context.flags().quality_first && !self.context.flags().p2p_only {
+            // Cost exchange must not stay on the degraded direct path that data avoids.
+            msg.for_each_packet_mut(|packet| {
+                packet
+                    .mut_peer_manager_header()
+                    .unwrap()
+                    .set_latency_first(true);
+            });
+        }
         // NOTE: if route info is not exchanged, this will return None. treat it as public server.
         let is_dst_peer_public_server = peers
             .get_route_peer_info(dst_peer_id)
@@ -978,6 +990,7 @@ impl PeerManagerCore {
             Arc::downgrade(&peers),
             encryptor.clone(),
             is_secure_mode_enabled,
+            context.clone(),
         );
         let peer_rpc_mgr = Arc::new(super::peer_rpc::PeerRpcManager::new_with_stats_manager(
             rpc_tspt.clone(),
@@ -4956,5 +4969,58 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+}
+
+#[cfg(test)]
+mod quality_rpc_tests {
+    use super::*;
+    use crate::{
+        packet::PacketType, peers::test_support::NoopPeerContext, tunnel::encrypt::NullCipher,
+    };
+
+    #[tokio::test]
+    async fn quality_rpc_control_packets_use_the_same_path_policy_as_business_packets() {
+        for (quality_first, p2p_only, latency_first) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(Flags {
+                quality_first,
+                p2p_only,
+                latency_first,
+                ..Default::default()
+            }));
+            let (sender, mut receiver) = super::super::create_packet_recv_chan();
+            let peers = Arc::new(PeerMap::new(sender, context.clone(), 1));
+            let transport = RpcTransport::new(
+                1,
+                Arc::downgrade(&peers),
+                Arc::new(NullCipher),
+                false,
+                context,
+            );
+            let mut packet = ZCPacket::new_with_payload(b"rpc quality");
+            packet.fill_peer_manager_hdr(1, 1, PacketType::RpcReq as u8);
+            transport.send(packet, 1).await.unwrap();
+            let envelope = crate::foundation::time::timeout(
+                Duration::from_secs(1),
+                super::super::recv_packet_envelope_from_chan(&mut receiver),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                envelope
+                    .into_parts()
+                    .0
+                    .peer_manager_header()
+                    .unwrap()
+                    .is_latency_first(),
+                quality_first && !p2p_only
+            );
+        }
     }
 }

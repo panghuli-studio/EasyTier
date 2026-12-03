@@ -10,6 +10,8 @@ Cost is `max(1, mean_successful_RTT_ms) + 2000 * failed_probes / successful_prob
 
 A new cost must differ by at least `max(10, previous_cost / 5)` and be confirmed by 3 consecutive estimates before publication. Small changes keep the previous cost. This is hysteresis on each edge cost; it is not a hold-down timer for a complete route.
 
+Peer RPC packets also use quality-aware forwarding when this mode is enabled, so cost exchange can leave a degraded direct path. Default-mode RPC routing is unchanged.
+
 Connection selection and direct-edge reporting use the same selected connection and published cost. Existing flow affinity is bypassed only in quality mode, allowing an active flow to leave a degraded transport; this can reorder in-flight packets. Normal mode retains upstream flow affinity and cached selection.
 
 `DirectConnectedPeerInfo` has optional route-cost and probe-sequence fields. The peer-center digest includes both. Receiving nodes expire a cost after 6 seconds without a new probe sequence, even if the center keeps returning a stale graph. Legacy nodes can decode the messages, but ignore quality fields. A new node falls back to measured RTT when a legacy field is absent. **Quality-aware selection requires upgrading every participating routing node and the elected center**; wire compatibility alone does not provide that guarantee.
