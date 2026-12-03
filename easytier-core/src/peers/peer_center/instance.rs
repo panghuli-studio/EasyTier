@@ -38,6 +38,9 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn network_name(&self) -> String;
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    fn latency_first(&self) -> bool {
+        false
+    }
 }
 
 struct PeerCenterBase {
@@ -238,16 +241,23 @@ impl PeerCenterInstance {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            latency_first: bool,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            latency_first: self.peer_mgr.latency_first(),
         });
 
         self.client
             .init_periodic_job(ctx, |client, ctx| async move {
+                let poll_interval_ms = if ctx.job_ctx.latency_first {
+                    1000
+                } else {
+                    15000
+                };
                 if ctx
                     .job_ctx
                     .global_peer_map_update_time
@@ -278,7 +288,7 @@ impl PeerCenterInstance {
 
                 if resp == GetGlobalPeerMapResponse::default() {
                     // digest match, no need to update
-                    return Ok(15000);
+                    return Ok(poll_interval_ms);
                 }
 
                 tracing::info!(
@@ -297,7 +307,7 @@ impl PeerCenterInstance {
                     .global_peer_map_update_time
                     .store(Instant::now());
 
-                Ok(15000)
+                Ok(poll_interval_ms)
             })
             .await;
     }
@@ -309,12 +319,14 @@ impl PeerCenterInstance {
 
             last_center_peer: AtomicCell<PeerId>,
             last_report_time: AtomicCell<Instant>,
+            latency_first: bool,
         }
         let ctx = Arc::new(Ctx {
             peer_mgr: self.peer_mgr.clone(),
             last_report_peers: Mutex::new(BTreeSet::new()),
             last_center_peer: AtomicCell::new(PeerId::default()),
             last_report_time: AtomicCell::new(Instant::now()),
+            latency_first: self.peer_mgr.latency_first(),
         });
 
         self.client
@@ -323,16 +335,18 @@ impl PeerCenterInstance {
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
                 let peer_list = peers.direct_peers.keys().copied().collect();
                 let job_ctx = &ctx.job_ctx;
+                let report_interval = if job_ctx.latency_first { 1 } else { 60 };
+                let poll_interval_ms = if job_ctx.latency_first { 1000 } else { 5000 };
 
                 // only report when:
                 // 1. center peer changed
-                // 2. last report time is more than 60 seconds
+                // 2. the report interval has elapsed
                 // 3. peers changed
                 if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
-                    && job_ctx.last_report_time.load().elapsed().as_secs() < 60
+                    && job_ctx.last_report_time.load().elapsed().as_secs() < report_interval
                     && *job_ctx.last_report_peers.lock().await == peer_list
                 {
-                    return Ok(5000);
+                    return Ok(poll_interval_ms);
                 }
 
                 let ret = client
@@ -353,7 +367,7 @@ impl PeerCenterInstance {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
                 }
 
-                Ok(5000)
+                Ok(poll_interval_ms)
             })
             .await;
     }

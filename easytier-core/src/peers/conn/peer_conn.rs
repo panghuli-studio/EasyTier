@@ -474,6 +474,10 @@ impl PeerConn {
     }
 
     fn max_ping_interval(&self) -> Duration {
+        // A relayed route can leave its direct alternative idle while its quality changes.
+        if self.context.flags().latency_first {
+            return Duration::from_secs(1);
+        }
         match self.origin {
             // TCP hole-punched connections need frequent traffic to stay alive.
             PeerConnectionOrigin::TcpHolePunch => Duration::from_secs(1),
@@ -1639,6 +1643,46 @@ mod tests {
     use super::*;
     use crate::{peers::test_support::NoopPeerContext, tunnel::ring::create_ring_tunnel_pair};
     use futures::FutureExt;
+
+    #[tokio::test]
+    async fn latency_first_keeps_idle_route_candidates_fresh() {
+        for latency_first in [false, true] {
+            for origin in [
+                PeerConnectionOrigin::Manual,
+                PeerConnectionOrigin::Direct,
+                PeerConnectionOrigin::Listener,
+                PeerConnectionOrigin::UdpHolePunch,
+                PeerConnectionOrigin::Attached,
+                PeerConnectionOrigin::TcpHolePunch,
+            ] {
+                let (tunnel, _remote) = create_ring_tunnel_pair();
+                let flags = easytier_proto::common::Flags {
+                    latency_first,
+                    ..Default::default()
+                };
+                let context = NoopPeerContext::default().with_flags(flags);
+                let mut conn = PeerConn::new(
+                    1,
+                    Arc::new(context),
+                    tunnel,
+                    Arc::new(PeerSessionStore::new()),
+                );
+                conn.origin = origin;
+                assert_eq!(
+                    conn.max_ping_interval(),
+                    Duration::from_secs(
+                        if latency_first || matches!(origin, PeerConnectionOrigin::TcpHolePunch) {
+                            1
+                        } else {
+                            32
+                        }
+                    ),
+                    "latency_first={latency_first}, origin={origin:?}",
+                );
+                assert!(!conn.fast_ping.load(Ordering::Relaxed));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
