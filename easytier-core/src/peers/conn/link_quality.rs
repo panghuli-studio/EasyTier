@@ -3,10 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WINDOW: Duration = Duration::from_secs(30);
+const WINDOW: Duration = Duration::from_secs(90);
 const FRESHNESS: Duration = Duration::from_secs(6);
-const MAX_SAMPLES: usize = 20;
+const MAX_SAMPLES: usize = 60;
 const MIN_SAMPLES: usize = 5;
+// One-sided 95% confidence, so a handful of lost probes cannot move the cost.
+const WILSON_Z: f64 = 1.64;
 pub(crate) const UNKNOWN_COST: i32 = 30_000;
 
 #[derive(Debug)]
@@ -26,6 +28,18 @@ impl Default for LinkQuality {
             candidate: None,
         }
     }
+}
+
+fn loss_lower_bound(failures: usize, total: usize) -> f64 {
+    if failures == 0 {
+        return 0.0;
+    }
+    let n = total as f64;
+    let p = failures as f64 / n;
+    let z2 = WILSON_Z * WILSON_Z;
+    let centre = p + z2 / (2.0 * n);
+    let margin = WILSON_Z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+    ((centre - margin) / (1.0 + z2 / n)).max(0.0)
 }
 
 fn material_change(old: i32, new: i32) -> bool {
@@ -55,8 +69,11 @@ impl LinkQuality {
         let failures = self.samples.len() - successes.len();
         // The existing ping deadline is 2000 ms. Charge its expected retry cost,
         // rather than multiplying a sub-millisecond RTT by the success ratio.
-        let cost = (latency_ms + 2000 * failures as u64 / successes.len() as u64)
-            .min(UNKNOWN_COST as u64) as i32;
+        // Using the lower confidence bound of the loss rate keeps equal, low
+        // random loss on every path from flapping the route.
+        let loss = loss_lower_bound(failures, self.samples.len());
+        let penalty = (2000.0 * loss / (1.0 - loss)) as u64;
+        let cost = (latency_ms + penalty).min(UNKNOWN_COST as u64) as i32;
         if !material_change(self.published, cost) {
             self.candidate = None;
             return;
@@ -99,11 +116,39 @@ mod tests {
             );
         }
         assert!(quality.cost(start + Duration::from_secs(20)) > 2 * 50);
-        for i in 20..55 {
+        for i in 20..130 {
             quality.record(start + Duration::from_secs(i), Some(500));
         }
-        assert_eq!(quality.cost(start + Duration::from_secs(55)), 1);
-        assert_eq!(quality.cost(start + Duration::from_secs(61)), UNKNOWN_COST);
+        assert!(quality.cost(start + Duration::from_secs(130)) < 10);
+        assert_eq!(quality.cost(start + Duration::from_secs(137)), UNKNOWN_COST);
+    }
+    #[test]
+    fn isolated_losses_do_not_penalize_a_path() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..200 {
+            quality.record(
+                start + Duration::from_secs(i),
+                if i % 60 == 30 { None } else { Some(50_000) },
+            );
+            if i >= 6 {
+                let cost = quality.cost(start + Duration::from_secs(i));
+                // A single lost probe used to add about 105 ms of cost.
+                assert!((50..=70).contains(&cost), "at {i}: {cost}");
+            }
+        }
+    }
+    #[test]
+    fn sustained_loss_is_penalized() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..120 {
+            quality.record(
+                start + Duration::from_secs(i),
+                if i % 10 == 0 { None } else { Some(50_000) },
+            );
+        }
+        assert!(quality.cost(start + Duration::from_secs(120)) > 50 + 100);
     }
     #[test]
     fn requires_samples_and_confirmations_and_ignores_small_jitter() {
@@ -130,7 +175,7 @@ mod tests {
         for i in 0..10 {
             quality.record(start + Duration::from_secs(i), Some(500));
         }
-        quality.record(start + Duration::from_secs(50), Some(500));
-        assert_eq!(quality.cost(start + Duration::from_secs(50)), UNKNOWN_COST);
+        quality.record(start + Duration::from_secs(200), Some(500));
+        assert_eq!(quality.cost(start + Duration::from_secs(200)), UNKNOWN_COST);
     }
 }
