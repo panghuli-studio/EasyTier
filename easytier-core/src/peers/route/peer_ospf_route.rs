@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{EdgeFiltered, EdgeRef, IntoNodeReferences},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -84,6 +84,12 @@ pub type Version = u32;
 
 // the cost (latency between two peers) is i32, i32::MAX is large enough.
 const AVOID_RELAY_COST: usize = i32::MAX as usize;
+// A challenger path must be this much cheaper than the incumbent, and the last
+// switch to this destination at least this long ago, before quality-first
+// routing moves traffic. Fortinet SD-WAN and ZeroTier bonding use the same
+// 10% margin; ZeroTier waits 15 s between optimizations.
+const PATH_SWITCH_MARGIN_PERCENT: usize = 10;
+const PATH_SWITCH_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Check if `child` CIDR is a subset of `parent` CIDR.
 /// Returns true if `child` is contained within `parent`, or if they are equal.
@@ -224,6 +230,8 @@ pub struct OspfRouteTable {
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
     cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
     next_hop_map_version: AtomicVersion,
+    path_hysteresis: bool,
+    last_switch: DashMap<PeerId, Instant>,
 }
 
 impl OspfRouteTable {
@@ -237,6 +245,15 @@ impl OspfRouteTable {
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
+            path_hysteresis: false,
+            last_switch: DashMap::with_shard_amount(small_map_shard_amount()),
+        }
+    }
+
+    pub fn with_path_hysteresis(enabled: bool) -> Self {
+        Self {
+            path_hysteresis: enabled,
+            ..Self::new()
         }
     }
 
@@ -369,6 +386,8 @@ impl OspfRouteTable {
         });
 
         shrink_dashmap(&self.peer_infos, None);
+        self.last_switch
+            .retain(|peer_id, _| self.next_hop_map.contains_key(peer_id));
         shrink_dashmap(&self.next_hop_map, None);
         shrink_dashmap(&self.suppressed_peer_ids, None);
         shrink_dashmap(&self.ipv4_peer_id_map, None);
@@ -432,6 +451,76 @@ impl OspfRouteTable {
         start_node: &NodeIndex,
         version: Version,
     ) {
+        self.gen_next_hop_map_with_least_cost_at(graph, start_node, version, Instant::now());
+    }
+
+    // Moves a destination off its previous first hop only when that path is
+    // unusable, or the new path is clearly cheaper and the last switch is old
+    // enough. Otherwise random cost noise flips the route back and forth.
+    fn apply_path_hysteresis(
+        &self,
+        graph: &PeerGraph,
+        start: NodeIndex,
+        version: Version,
+        now: Instant,
+        costs: &mut HashMap<NodeIndex, usize>,
+        next_hops: &mut HashMap<NodeIndex, (NodeIndex, usize)>,
+    ) {
+        let node_of: HashMap<PeerId, NodeIndex> = graph
+            .node_references()
+            .map(|(idx, id)| (*id, idx))
+            .collect();
+        let mut constrained = HashMap::new();
+        let dsts: Vec<NodeIndex> = next_hops.keys().copied().collect();
+        for dst in dsts {
+            if dst == start {
+                continue;
+            }
+            let (new_hop, _) = next_hops[&dst];
+            let dst_peer = graph[dst];
+            let Some(old) = self.next_hop_map.get(&dst_peer).map(|x| *x) else {
+                continue;
+            };
+            if old.version >= version || old.next_hop_peer_id == graph[new_hop] {
+                continue;
+            }
+            let Some(&old_hop) = node_of.get(&old.next_hop_peer_id) else {
+                self.last_switch.insert(dst_peer, now);
+                continue;
+            };
+            let (old_costs, old_hops) = constrained.entry(old_hop).or_insert_with(|| {
+                let only_old_hop =
+                    EdgeFiltered::from_fn(graph, |e| e.source() != start || e.target() == old_hop);
+                dijkstra_with_first_hop(&only_old_hop, start, |e| *e.weight())
+            });
+            let Some(&old_cost) = old_costs.get(&dst) else {
+                self.last_switch.insert(dst_peer, now);
+                continue;
+            };
+            let new_cost = costs[&dst];
+            let dead = old_cost >= crate::peers::conn::link_quality::UNKNOWN_COST as usize;
+            let clearly_cheaper = new_cost.saturating_mul(100)
+                < old_cost.saturating_mul(100 - PATH_SWITCH_MARGIN_PERCENT);
+            let waited = self
+                .last_switch
+                .get(&dst_peer)
+                .is_none_or(|at| now.duration_since(*at) >= PATH_SWITCH_MIN_INTERVAL);
+            if dead || (clearly_cheaper && waited) {
+                self.last_switch.insert(dst_peer, now);
+            } else {
+                costs.insert(dst, old_cost);
+                next_hops.insert(dst, old_hops[&dst]);
+            }
+        }
+    }
+
+    fn gen_next_hop_map_with_least_cost_at(
+        &self,
+        graph: &PeerGraph,
+        start_node: &NodeIndex,
+        version: Version,
+        now: Instant,
+    ) {
         if graph.node_weight(*start_node).is_none() {
             tracing::warn!(
                 ?start_node,
@@ -440,7 +529,18 @@ impl OspfRouteTable {
             );
             return;
         }
-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        let (mut costs, mut next_hops) =
+            dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        if self.path_hysteresis {
+            self.apply_path_hysteresis(
+                graph,
+                *start_node,
+                version,
+                now,
+                &mut costs,
+                &mut next_hops,
+            );
+        }
 
         for (dst, (next_hop, path_len)) in next_hops.iter() {
             let info = OspfNextHopInfo {
@@ -2420,7 +2520,9 @@ impl PeerRouteServiceImpl {
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
-            route_table_with_cost: OspfRouteTable::new(),
+            route_table_with_cost: OspfRouteTable::with_path_hysteresis(
+                context.flags().quality_first && !context.flags().p2p_only,
+            ),
             foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
 
@@ -6520,5 +6622,113 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[derive(Default)]
+    struct FixedCosts(std::sync::Mutex<HashMap<(PeerId, PeerId), i32>>);
+
+    impl FixedCosts {
+        fn set(&self, a: PeerId, b: PeerId, cost: i32) {
+            let mut costs = self.0.lock().unwrap();
+            costs.insert((a, b), cost);
+            costs.insert((b, a), cost);
+        }
+    }
+
+    impl RouteCostCalculatorInterface for FixedCosts {
+        fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+            self.0.lock().unwrap()[&(src, dst)]
+        }
+    }
+
+    // Peer 1 reaches peer 3 directly or through relay peer 2.
+    struct HysteresisLab {
+        table: OspfRouteTable,
+        costs: FixedCosts,
+        version: Version,
+        start: Instant,
+    }
+
+    impl HysteresisLab {
+        fn new(direct: i32, relay_leg: i32) -> Self {
+            let costs = FixedCosts::default();
+            costs.set(1, 3, direct);
+            costs.set(1, 2, relay_leg);
+            costs.set(2, 3, relay_leg);
+            Self {
+                table: OspfRouteTable::with_path_hysteresis(true),
+                costs,
+                version: 0,
+                start: Instant::now(),
+            }
+        }
+
+        fn route_at(&mut self, secs: u64) -> PeerId {
+            self.version += 1;
+            let snapshot = OspfRouteSnapshot {
+                peer_infos: vec![peer(1), peer(2), peer(3)],
+                conn_map: vec![
+                    connected(1, [2, 3]),
+                    connected(2, [1, 3]),
+                    connected(3, [1, 2]),
+                ],
+                suppressed_peer_ids: BTreeSet::new(),
+                version: self.version,
+            };
+            let (graph, start_node) = OspfRouteTable::build_peer_graph_from_snapshot(
+                1,
+                &snapshot,
+                &snapshot.lookup(),
+                &self.costs,
+            );
+            self.table.gen_next_hop_map_with_least_cost_at(
+                &graph,
+                &start_node,
+                self.version,
+                self.start + Duration::from_secs(secs),
+            );
+            self.table.get_next_hop(3).unwrap().next_hop_peer_id
+        }
+    }
+
+    #[test]
+    fn path_hysteresis_ignores_gains_inside_the_margin() {
+        let mut lab = HysteresisLab::new(100, 60);
+        assert_eq!(lab.route_at(0), 3);
+        // Relay costs 95, only 5% below the direct path's 100.
+        lab.costs.set(1, 2, 48);
+        lab.costs.set(2, 3, 47);
+        assert_eq!(lab.route_at(60), 3);
+        // Relay costs 80, 20% below.
+        lab.costs.set(1, 2, 40);
+        lab.costs.set(2, 3, 40);
+        assert_eq!(lab.route_at(61), 2);
+    }
+
+    #[test]
+    fn path_hysteresis_waits_between_switches_but_not_for_a_dead_path() {
+        let mut lab = HysteresisLab::new(100, 60);
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 2, 40);
+        lab.costs.set(2, 3, 40);
+        assert_eq!(lab.route_at(10), 2);
+        // The direct path becomes clearly cheaper again, but 15 s have not passed.
+        lab.costs.set(1, 3, 50);
+        assert_eq!(lab.route_at(20), 2);
+        assert_eq!(lab.route_at(25), 3);
+        // A link with no usable probes switches immediately.
+        lab.costs
+            .set(1, 3, crate::peers::conn::link_quality::UNKNOWN_COST);
+        assert_eq!(lab.route_at(26), 2);
+    }
+
+    #[test]
+    fn without_hysteresis_a_small_gain_switches_at_once() {
+        let mut lab = HysteresisLab::new(100, 60);
+        lab.table = OspfRouteTable::new();
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 2, 48);
+        lab.costs.set(2, 3, 47);
+        assert_eq!(lab.route_at(1), 2);
     }
 }

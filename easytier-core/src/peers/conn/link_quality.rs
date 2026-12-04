@@ -7,6 +7,8 @@ const WINDOW: Duration = Duration::from_secs(90);
 const FRESHNESS: Duration = Duration::from_secs(6);
 const MAX_SAMPLES: usize = 60;
 const MIN_SAMPLES: usize = 5;
+// Fortinet SD-WAN declares a member dead after 5 consecutive failed probes.
+const DEAD_AFTER_FAILURES: usize = 5;
 // One-sided 95% confidence, so a handful of lost probes cannot move the cost.
 const WILSON_Z: f64 = 1.64;
 pub(crate) const UNKNOWN_COST: i32 = 30_000;
@@ -58,6 +60,18 @@ impl LinkQuality {
         self.samples.push_back((now, rtt_us));
         while self.samples.len() > MAX_SAMPLES {
             self.samples.pop_front();
+        }
+        let dead = self.samples.len() >= DEAD_AFTER_FAILURES
+            && self
+                .samples
+                .iter()
+                .rev()
+                .take(DEAD_AFTER_FAILURES)
+                .all(|(_, rtt)| rtt.is_none());
+        if dead {
+            self.published = UNKNOWN_COST;
+            self.candidate = None;
+            return;
         }
         let successes: Vec<_> = self.samples.iter().filter_map(|(_, rtt)| *rtt).collect();
         if self.samples.len() < MIN_SAMPLES || successes.is_empty() {
@@ -137,6 +151,21 @@ mod tests {
                 assert!((50..=70).contains(&cost), "at {i}: {cost}");
             }
         }
+    }
+    #[test]
+    fn consecutive_failures_mark_the_link_dead_at_once() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..60 {
+            quality.record(start + Duration::from_secs(i), Some(50_000));
+        }
+        assert_eq!(quality.cost(start + Duration::from_secs(60)), 50);
+        for i in 60..64 {
+            quality.record(start + Duration::from_secs(i), None);
+        }
+        assert_eq!(quality.cost(start + Duration::from_secs(64)), 50);
+        quality.record(start + Duration::from_secs(64), None);
+        assert_eq!(quality.cost(start + Duration::from_secs(65)), UNKNOWN_COST);
     }
     #[test]
     fn sustained_loss_is_penalized() {

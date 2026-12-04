@@ -4,11 +4,13 @@
 
 The policy measures **matching Ping/Pong round-trip failures**, not an estimate of all data-packet loss. Liveness echoes preserve upstream connection liveness but count as failed quality probes. TCP retransmissions are generally reflected in RTT rather than probe loss.
 
-Each connection keeps at most 20 probes from the last 30 seconds. A usable estimate requires 5 samples and at least one Pong. No update for 6 seconds, or insufficient samples, gives an unknown cost of 30000. RTT samples and the existing latency display remain unchanged.
+Each connection keeps at most 60 probes from the last 90 seconds. A usable estimate requires 5 samples and at least one Pong. Five consecutive failed probes mark the link dead at once (unknown cost 30000), as Fortinet SD-WAN does. No update for 6 seconds, or insufficient samples, gives an unknown cost of 30000. RTT samples and the existing latency display remain unchanged.
 
-Cost is `max(1, mean_successful_RTT_ms) + 2000 * failed_probes / successful_probes`, capped at 30000. The 2000 ms budget is the actual existing probe timeout. This explicitly values avoiding failed round trips even when successful RTTs are below one millisecond. It is a routing preference, not a TCP throughput model or a promise that a given relay is optimal.
+Cost is `max(1, mean_successful_RTT_ms) + 2000 * p / (1 - p)`, capped at 30000, where `p` is the lower bound of the 95% one-sided Wilson interval of the failure ratio. The bound keeps an isolated lost probe from moving the cost: with the former raw ratio, equal 1% random loss on every path flipped the route about 56 times an hour in simulation. The 2000 ms budget is the actual existing probe timeout. This explicitly values avoiding failed round trips even when successful RTTs are below one millisecond. It is a routing preference, not a TCP throughput model or a promise that a given relay is optimal.
 
-A new cost must differ by at least `max(10, previous_cost / 5)` and be confirmed by 3 consecutive estimates before publication. Small changes keep the previous cost. This is hysteresis on each edge cost; it is not a hold-down timer for a complete route.
+A new cost must differ by at least `max(10, previous_cost / 5)` and be confirmed by 3 consecutive estimates before publication. Small changes keep the previous cost. This is hysteresis on each edge cost.
+
+Route selection adds hysteresis per destination: the previous first hop is kept unless its path is dead (cost at least 30000 or no longer connected) or the new path is more than 10% cheaper and the last switch to that destination was at least 15 seconds ago. Both numbers are the ones Fortinet SD-WAN (link-cost-threshold) and ZeroTier bonding (optimize threshold and interval) use. Only the cost-based table is affected, and only when `quality_first` is on.
 
 Peer RPC packets also use quality-aware forwarding when this mode is enabled, so cost exchange can leave a degraded direct path. Default-mode RPC routing is unchanged.
 
@@ -16,4 +18,4 @@ Connection selection and direct-edge reporting use the same selected connection 
 
 `DirectConnectedPeerInfo` has optional route-cost and probe-sequence fields. The peer-center digest includes both. Receiving nodes expire a cost after 6 seconds without a new probe sequence, even if the center keeps returning a stale graph. Legacy nodes can decode the messages, but ignore quality fields. A new node falls back to measured RTT when a legacy field is absent. **Quality-aware selection requires upgrading every participating routing node and the elected center**; wire compatibility alone does not provide that guarantee.
 
-Tests cover a lossy sub-millisecond direct edge, recovery, insufficient and expired samples, small RTT jitter, active-flow connection selection, true RTT preservation, receiver-side expiry, and old/new protobuf messages. Network acceptance and observed limits are recorded by the consuming deployment project; no release is implied by these tests.
+Tests cover a lossy sub-millisecond direct edge, isolated versus sustained loss, a dead link, the route margin, the minimum switch interval, recovery, insufficient and expired samples, small RTT jitter, active-flow connection selection, true RTT preservation, receiver-side expiry, and old/new protobuf messages. Network acceptance and observed limits are recorded by the consuming deployment project; no release is implied by these tests.
