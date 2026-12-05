@@ -575,6 +575,9 @@ impl OspfRouteTable {
             }
             let (new_hop, _) = next_hops[&dst];
             let dst_peer = graph[dst];
+            if self.resolved_policy.read().contains_key(&dst_peer) {
+                continue;
+            }
             let Some(old) = self.next_hop_map.get(&dst_peer).map(|x| *x) else {
                 continue;
             };
@@ -596,26 +599,22 @@ impl OspfRouteTable {
             };
             let new_cost = costs[&dst];
             let dead = old_cost >= crate::peers::conn::link_quality::UNKNOWN_COST as usize;
-            // If the old hop's own best path to `dst` runs through us, keeping it
-            // would bounce packets between the two of us for the whole hold time.
-            let routes_back = graph
-                .edges_connecting(start, old_hop)
-                .map(|e| *e.weight())
-                .min()
-                .is_some_and(|first_leg| {
-                    from_old_hop
-                        .entry(old_hop)
-                        .or_insert_with(|| dijkstra(graph, old_hop, None, |e| *e.weight()))
-                        .get(&dst)
-                        .is_some_and(|best| *best < old_cost.saturating_sub(first_leg))
-                });
+            // Feasibility condition (as in EIGRP): hold the old hop only if its own
+            // best distance to `dst` is strictly smaller than ours. Otherwise two
+            // neighbours that both hold each other bounce packets for the whole hold
+            // time, and no condition on a single node's view can rule that out.
+            let infeasible = from_old_hop
+                .entry(old_hop)
+                .or_insert_with(|| dijkstra(graph, old_hop, None, |e| *e.weight()))
+                .get(&dst)
+                .is_none_or(|best| *best >= new_cost);
             let clearly_cheaper = new_cost.saturating_mul(100)
                 < old_cost.saturating_mul(100 - PATH_SWITCH_MARGIN_PERCENT);
             let waited = self
                 .last_switch
                 .get(&dst_peer)
                 .is_none_or(|at| now.duration_since(*at) >= PATH_SWITCH_MIN_INTERVAL);
-            if dead || routes_back || (clearly_cheaper && waited) {
+            if dead || infeasible || (clearly_cheaper && waited) {
                 self.last_switch.insert(dst_peer, now);
             } else {
                 costs.insert(dst, old_cost);
@@ -6923,5 +6922,29 @@ mod tests {
         assert_eq!(lab.route_at(1), 2);
         lab.costs.set(1, 3, 20);
         assert_eq!(lab.route_at(6), 3);
+    }
+
+    #[test]
+    fn path_hysteresis_keeps_only_hops_that_are_closer_to_the_destination() {
+        // Node 1 routes to 3 through 2. Both of them then see the direct links to
+        // 3 settle at the same cost: 2's own best path is the direct link (12), no
+        // closer than ours, so if 2 also held on to its old hop (us) the two would
+        // send each other's packets back and forth.
+        let mut lab = HysteresisLab::new(50, 1);
+        lab.costs.set(2, 3, 10);
+        assert_eq!(lab.route_at(0), 2);
+        lab.costs.set(1, 3, 12);
+        lab.costs.set(2, 3, 12);
+        assert_eq!(lab.route_at(1), 3);
+    }
+
+    #[test]
+    fn hysteresis_does_not_override_a_path_rule() {
+        // A rule that resolves after the route was chosen (here: set after the
+        // first route) must win over the held direct hop at once.
+        let mut lab = HysteresisLab::new(20, 30);
+        assert_eq!(lab.route_at(0), 3);
+        lab.table.path_policy = PathPolicy::parse("c=relay").0;
+        assert_eq!(lab.route_at(1), 2);
     }
 }
