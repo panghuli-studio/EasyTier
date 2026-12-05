@@ -12,6 +12,18 @@ A new cost must differ by at least `max(10, previous_cost / 5)` and be confirmed
 
 Route selection adds hysteresis per destination: the previous first hop is kept unless its path is dead (cost at least 30000 or no longer connected) or the new path is more than 10% cheaper and the last switch to that destination was at least 15 seconds ago. Both numbers are the ones Fortinet SD-WAN (link-cost-threshold) and ZeroTier bonding (optimize threshold and interval) use. Only the cost-based table is affected, and only when `quality_first` is on.
 
+## Per-peer path rules
+
+`peer_path_policy` (`--peer-path-policy`, `ET_PEER_PATH_POLICY`, `peer_path_policy` in TOML) pins the path to chosen peers and leaves every other peer on automatic selection. It is a comma separated list keyed by hostname, case-insensitive:
+
+- `host=direct`: reach `host` only over a direct connection. Without one the peer is unreachable; traffic never goes through a relay.
+- `host=relay`: never use a direct connection to `host`; any relay may carry the traffic.
+- `host=relay@hostA|hostB`: as `relay`, but the first hop must be one of the listed hostnames.
+
+Example: `--peer-path-policy "nuc=direct,hk-box=relay@relay-hk|relay-tw"`.
+
+A rule is local: it decides this node's route to `host` and this node's attempts to connect to it. Write it on both ends to pin both directions. A `relay` rule also stops direct-connection and UDP/TCP hole-punch attempts to that peer. The rule applies to the cost-based route table, so it takes effect only with `latency_first` or `quality_first`; without either the node logs a warning. A rule that cannot be satisfied (no direct link for `direct`, no listed relay reachable for `relay@...`) leaves the peer unreachable instead of falling back. Entries that do not parse are logged as errors and skipped.
+
 Peer RPC packets also use quality-aware forwarding when this mode is enabled, so cost exchange can leave a degraded direct path. Default-mode RPC routing is unchanged.
 
 Connection selection and direct-edge reporting use the same selected connection and published cost. Existing flow affinity is bypassed only in quality mode, allowing an active flow to leave a degraded transport; this can reorder in-flight packets. Normal mode retains upstream flow affinity and cached selection.

@@ -1509,6 +1509,10 @@ impl PeerManagerCore {
         (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
+    pub fn path_policy(&self) -> crate::peers::path_policy::PathPolicy {
+        crate::peers::path_policy::PathPolicy::parse(&self.context.flags().peer_path_policy).0
+    }
+
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
         P2pPolicyFlags {

@@ -40,9 +40,11 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
+        let path_policy = PeerManagerCore::path_policy(self);
         self.list_route_snapshots()
             .await
             .into_iter()
+            .filter(|route| !path_policy.forbids_direct(&route.hostname))
             .filter_map(|route| {
                 let udp_nat_type = route
                     .stun_info
@@ -141,9 +143,11 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
         let now = Instant::now();
         let peer_map = self.get_peer_map();
+        let path_policy = PeerManagerCore::path_policy(self);
         self.list_route_snapshots()
             .await
             .into_iter()
+            .filter(|route| !path_policy.forbids_direct(&route.hostname))
             .map(|route| TcpPunchCandidate {
                 peer_id: route.peer_id,
                 tcp_nat_type: route

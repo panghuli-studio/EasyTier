@@ -35,6 +35,7 @@ use crate::{
     config::PeerId,
     config::peers::PeerGroupIdentity,
     foundation::small_map_shard_amount,
+    peers::path_policy::{PathMode, PathPolicy},
     peers::{
         PeerPacketFilter,
         context::{
@@ -232,6 +233,15 @@ pub struct OspfRouteTable {
     next_hop_map_version: AtomicVersion,
     path_hysteresis: bool,
     last_switch: DashMap<PeerId, Instant>,
+    path_policy: PathPolicy,
+    resolved_policy: RwLock<HashMap<PeerId, ResolvedPathMode>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedPathMode {
+    Direct,
+    // `None` accepts any relay; `Some` lists the peers allowed as first hop.
+    Relay(Option<HashSet<PeerId>>),
 }
 
 impl OspfRouteTable {
@@ -247,13 +257,99 @@ impl OspfRouteTable {
             next_hop_map_version: AtomicVersion::new(),
             path_hysteresis: false,
             last_switch: DashMap::with_shard_amount(small_map_shard_amount()),
+            path_policy: PathPolicy::default(),
+            resolved_policy: RwLock::new(HashMap::new()),
         }
     }
 
-    pub fn with_path_hysteresis(enabled: bool) -> Self {
+    pub fn with_options(path_hysteresis: bool, path_policy: PathPolicy) -> Self {
         Self {
-            path_hysteresis: enabled,
+            path_hysteresis,
+            path_policy,
             ..Self::new()
+        }
+    }
+
+    fn resolve_path_policy(&self, snapshot: &OspfRouteSnapshot) {
+        if self.path_policy.is_empty() {
+            return;
+        }
+        let peer_of: HashMap<String, PeerId> = snapshot
+            .peer_infos
+            .iter()
+            .filter_map(|p| Some((p.info.hostname.as_ref()?.to_ascii_lowercase(), p.peer_id)))
+            .collect();
+        let mut resolved = HashMap::new();
+        for (host, mode) in self.path_policy.iter() {
+            let Some(&peer_id) = peer_of.get(host) else {
+                continue;
+            };
+            let mode = match mode {
+                PathMode::Direct => ResolvedPathMode::Direct,
+                PathMode::Relay { via } if via.is_empty() => ResolvedPathMode::Relay(None),
+                PathMode::Relay { via } => ResolvedPathMode::Relay(Some(
+                    via.iter().filter_map(|h| peer_of.get(h).copied()).collect(),
+                )),
+            };
+            resolved.insert(peer_id, mode);
+        }
+        *self.resolved_policy.write() = resolved;
+    }
+
+    // Overrides the automatic result for peers that have an explicit rule. A
+    // destination that cannot satisfy its rule is left unreachable on purpose.
+    fn apply_path_policy(
+        &self,
+        graph: &PeerGraph,
+        start: NodeIndex,
+        costs: &mut HashMap<NodeIndex, usize>,
+        next_hops: &mut HashMap<NodeIndex, (NodeIndex, usize)>,
+    ) {
+        let resolved = self.resolved_policy.read();
+        if resolved.is_empty() {
+            return;
+        }
+        let node_of: HashMap<PeerId, NodeIndex> = graph
+            .node_references()
+            .map(|(idx, id)| (*id, idx))
+            .collect();
+        for (peer_id, mode) in resolved.iter() {
+            let Some(&dst) = node_of.get(peer_id) else {
+                continue;
+            };
+            if dst == start {
+                continue;
+            }
+            let chosen = match mode {
+                ResolvedPathMode::Direct => graph
+                    .edges_connecting(start, dst)
+                    .map(|e| *e.weight())
+                    .min()
+                    .map(|cost| (cost, (dst, 1))),
+                ResolvedPathMode::Relay(via) => {
+                    let relays_only = EdgeFiltered::from_fn(graph, |e| {
+                        e.source() != start
+                            || (e.target() != dst
+                                && via.as_ref().is_none_or(|v| v.contains(&graph[e.target()])))
+                    });
+                    let (path_costs, path_hops) =
+                        dijkstra_with_first_hop(&relays_only, start, |e| *e.weight());
+                    path_costs
+                        .get(&dst)
+                        .zip(path_hops.get(&dst))
+                        .map(|(cost, hop)| (*cost, *hop))
+                }
+            };
+            match chosen {
+                Some((cost, hop)) => {
+                    costs.insert(dst, cost);
+                    next_hops.insert(dst, hop);
+                }
+                None => {
+                    costs.remove(&dst);
+                    next_hops.remove(&dst);
+                }
+            }
         }
     }
 
@@ -531,6 +627,7 @@ impl OspfRouteTable {
         }
         let (mut costs, mut next_hops) =
             dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        self.apply_path_policy(graph, *start_node, &mut costs, &mut next_hops);
         if self.path_hysteresis {
             self.apply_path_hysteresis(
                 graph,
@@ -571,6 +668,7 @@ impl OspfRouteTable {
         cost_calc: &T,
     ) {
         let version = snapshot.version;
+        self.resolve_path_policy(snapshot);
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
@@ -2506,6 +2604,18 @@ impl Debug for PeerRouteServiceImpl {
 
 #[allow(dead_code)]
 impl PeerRouteServiceImpl {
+    fn configured_path_policy(context: &ArcPeerContext) -> PathPolicy {
+        let flags = context.flags();
+        let (policy, invalid) = PathPolicy::parse(&flags.peer_path_policy);
+        for entry in invalid {
+            tracing::error!(entry, "ignoring invalid peer_path_policy entry");
+        }
+        if !policy.is_empty() && !(flags.latency_first || flags.quality_first) {
+            tracing::warn!("peer_path_policy has no effect without latency_first or quality_first");
+        }
+        policy
+    }
+
     fn new(my_peer_id: PeerId, context: ArcPeerContext) -> Self {
         PeerRouteServiceImpl {
             my_peer_id,
@@ -2520,8 +2630,9 @@ impl PeerRouteServiceImpl {
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
-            route_table_with_cost: OspfRouteTable::with_path_hysteresis(
+            route_table_with_cost: OspfRouteTable::with_options(
                 context.flags().quality_first && !context.flags().p2p_only,
+                Self::configured_path_policy(&context),
             ),
             foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -6647,6 +6758,7 @@ mod tests {
         costs: FixedCosts,
         version: Version,
         start: Instant,
+        direct_connected: bool,
     }
 
     impl HysteresisLab {
@@ -6656,25 +6768,45 @@ mod tests {
             costs.set(1, 2, relay_leg);
             costs.set(2, 3, relay_leg);
             Self {
-                table: OspfRouteTable::with_path_hysteresis(true),
+                table: OspfRouteTable::with_options(true, PathPolicy::default()),
                 costs,
                 version: 0,
                 start: Instant::now(),
+                direct_connected: true,
             }
         }
 
+        fn with_policy(mut self, spec: &str) -> Self {
+            self.table = OspfRouteTable::with_options(false, PathPolicy::parse(spec).0);
+            self
+        }
+
         fn route_at(&mut self, secs: u64) -> PeerId {
+            self.route_opt_at(secs).unwrap()
+        }
+
+        fn route_opt_at(&mut self, secs: u64) -> Option<PeerId> {
             self.version += 1;
+            let named = |id: PeerId, name: &str| {
+                let mut p = peer(id);
+                p.info.hostname = Some(name.to_owned());
+                p
+            };
             let snapshot = OspfRouteSnapshot {
-                peer_infos: vec![peer(1), peer(2), peer(3)],
-                conn_map: vec![
-                    connected(1, [2, 3]),
-                    connected(2, [1, 3]),
-                    connected(3, [1, 2]),
-                ],
+                peer_infos: vec![named(1, "A"), named(2, "b"), named(3, "c")],
+                conn_map: if self.direct_connected {
+                    vec![
+                        connected(1, [2, 3]),
+                        connected(2, [1, 3]),
+                        connected(3, [1, 2]),
+                    ]
+                } else {
+                    vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])]
+                },
                 suppressed_peer_ids: BTreeSet::new(),
                 version: self.version,
             };
+            self.table.resolve_path_policy(&snapshot);
             let (graph, start_node) = OspfRouteTable::build_peer_graph_from_snapshot(
                 1,
                 &snapshot,
@@ -6687,7 +6819,7 @@ mod tests {
                 self.version,
                 self.start + Duration::from_secs(secs),
             );
-            self.table.get_next_hop(3).unwrap().next_hop_peer_id
+            self.table.get_next_hop(3).map(|hop| hop.next_hop_peer_id)
         }
     }
 
@@ -6730,5 +6862,38 @@ mod tests {
         lab.costs.set(1, 2, 48);
         lab.costs.set(2, 3, 47);
         assert_eq!(lab.route_at(1), 2);
+    }
+
+    #[test]
+    fn relay_rule_avoids_a_cheaper_direct_path() {
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay");
+        assert_eq!(lab.route_at(0), 2);
+    }
+
+    #[test]
+    fn relay_rule_can_name_the_allowed_relays() {
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay@B");
+        assert_eq!(lab.route_at(0), 2);
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay@elsewhere");
+        assert_eq!(lab.route_opt_at(0), None);
+    }
+
+    #[test]
+    fn direct_rule_never_uses_a_relay() {
+        let mut lab = HysteresisLab::new(100, 10).with_policy("c=direct");
+        assert_eq!(lab.route_at(0), 3);
+        lab.direct_connected = false;
+        assert_eq!(lab.route_opt_at(1), None);
+    }
+
+    #[test]
+    fn peers_without_a_rule_stay_automatic() {
+        let mut lab = HysteresisLab::new(100, 10).with_policy("other=direct");
+        assert_eq!(lab.route_at(0), 2);
+        let mut lab = HysteresisLab::new(100, 10).with_policy("c=direct");
+        lab.direct_connected = true;
+        assert_eq!(lab.route_at(0), 3);
+        let mut lab = HysteresisLab::new(100, 10);
+        assert_eq!(lab.route_at(0), 2);
     }
 }
