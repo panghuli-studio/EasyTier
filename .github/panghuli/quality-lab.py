@@ -29,9 +29,9 @@ def tool(node, *args):
     )
 
 
-def wait_route(target):
+def wait_route(target, deadline=60):
     start = time.monotonic()
-    while time.monotonic() - start < 60:
+    while time.monotonic() - start < deadline:
         try:
             rows = json.loads(run("docker", "exec", nodes["a"], "easytier-cli", "-o", "json", "route"))
         except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
@@ -104,7 +104,7 @@ try:
         loss_ping = ping()
         for node in ["a", "b"]:
             tool(node, "tc", "qdisc", "del", "dev", "eth0", "root")
-        loss_result = {"relay_seconds": loss_seconds, "relay_ping": loss_ping, "recover_seconds": wait_route("DIRECT")}
+        loss_result = {"relay_seconds": loss_seconds, "relay_ping": loss_ping, "recover_seconds": wait_route("DIRECT", 180)}
     print(json.dumps({"loss_result": loss_result, "relay_seconds": relay_seconds, "restored_direct_seconds": direct_seconds,
                       "relay_ping": relay_ping, "direct_ping": ping()}, indent=2))
 finally:

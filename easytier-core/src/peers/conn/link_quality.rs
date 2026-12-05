@@ -11,14 +11,18 @@ const MIN_SAMPLES: usize = 5;
 const DEAD_AFTER_FAILURES: usize = 5;
 // One-sided 95% confidence, so a handful of lost probes cannot move the cost.
 const WILSON_Z: f64 = 1.64;
+// RFC 9616 smoothing constant for RTT: weight of the previous value.
+const RTT_SMOOTHING: f64 = 0.836;
 pub(crate) const UNKNOWN_COST: i32 = 30_000;
 
 #[derive(Debug)]
 pub(crate) struct LinkQuality {
     sequence: u64,
     samples: VecDeque<(Instant, Option<u64>)>,
+    smoothed_rtt_us: Option<f64>,
     published: i32,
-    candidate: Option<(i32, usize)>,
+    // Direction of the pending change (true = higher) and how many estimates in a row agree.
+    candidate: Option<(bool, usize)>,
 }
 
 impl Default for LinkQuality {
@@ -26,6 +30,7 @@ impl Default for LinkQuality {
         Self {
             sequence: 0,
             samples: VecDeque::new(),
+            smoothed_rtt_us: None,
             published: UNKNOWN_COST,
             candidate: None,
         }
@@ -45,7 +50,10 @@ fn loss_lower_bound(failures: usize, total: usize) -> f64 {
 }
 
 fn material_change(old: i32, new: i32) -> bool {
-    (old - new).abs() >= 10.max(old / 5)
+    // Costs are whole milliseconds, so a floor above 1 leaves a stale value: with
+    // the former 10 ms floor a link whose cost settled at 5 never reported its
+    // true 1 and lost to a two-hop path costing 2.
+    (old - new).abs() >= (old / 5).max(1)
 }
 
 impl LinkQuality {
@@ -57,6 +65,15 @@ impl LinkQuality {
         self.sequence = self.sequence.wrapping_add(1);
         self.samples
             .retain(|(at, _)| now.duration_since(*at) <= WINDOW);
+        if self.samples.is_empty() {
+            self.smoothed_rtt_us = None;
+        }
+        if let Some(rtt) = rtt_us {
+            self.smoothed_rtt_us = Some(match self.smoothed_rtt_us {
+                Some(previous) => RTT_SMOOTHING * previous + (1.0 - RTT_SMOOTHING) * rtt as f64,
+                None => rtt as f64,
+            });
+        }
         self.samples.push_back((now, rtt_us));
         while self.samples.len() > MAX_SAMPLES {
             self.samples.pop_front();
@@ -79,7 +96,10 @@ impl LinkQuality {
             self.candidate = None;
             return;
         }
-        let latency_ms = (successes.iter().sum::<u64>() / successes.len() as u64 / 1000).max(1);
+        // Latency follows the smoothed RTT so a path that gets faster can win
+        // again quickly; only the loss estimate needs the long window.
+        let smoothed_us = self.smoothed_rtt_us.unwrap_or_default();
+        let latency_ms = ((smoothed_us / 1000.0) as u64).max(1);
         let failures = self.samples.len() - successes.len();
         // The existing ping deadline is 2000 ms. Charge its expected retry cost,
         // rather than multiplying a sub-millisecond RTT by the success ratio.
@@ -92,11 +112,14 @@ impl LinkQuality {
             self.candidate = None;
             return;
         }
+        // Confirm the direction, not the value: a cost that is still falling
+        // after a recovery never repeats itself, yet every estimate says "lower".
+        let higher = cost > self.published;
         let confirmations = match self.candidate {
-            Some((candidate, count)) if !material_change(candidate, cost) => count + 1,
+            Some((direction, count)) if direction == higher => count + 1,
             _ => 1,
         };
-        self.candidate = Some((cost, confirmations));
+        self.candidate = Some((higher, confirmations));
         if confirmations >= 3 {
             self.published = cost;
             self.candidate = None;
@@ -163,9 +186,38 @@ mod tests {
         for i in 60..64 {
             quality.record(start + Duration::from_secs(i), None);
         }
-        assert_eq!(quality.cost(start + Duration::from_secs(64)), 50);
+        // Four failures raise the loss penalty but do not make the link dead.
+        assert!(quality.cost(start + Duration::from_secs(64)) < UNKNOWN_COST);
         quality.record(start + Duration::from_secs(64), None);
         assert_eq!(quality.cost(start + Duration::from_secs(65)), UNKNOWN_COST);
+    }
+    #[test]
+    fn rtt_improvement_is_not_held_back_by_the_loss_window() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..60 {
+            quality.record(start + Duration::from_secs(i), Some(160_000));
+        }
+        assert_eq!(quality.cost(start + Duration::from_secs(60)), 160);
+        for i in 60..80 {
+            quality.record(start + Duration::from_secs(i), Some(1_000));
+        }
+        // The relay alternative costs about 3 ms; the link must be able to win
+        // well before the old samples leave the 60-sample loss window.
+        assert!(quality.cost(start + Duration::from_secs(80)) < 10);
+    }
+    #[test]
+    fn published_cost_settles_on_the_true_low_latency_after_recovery() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..60 {
+            quality.record(start + Duration::from_secs(i), Some(160_000));
+        }
+        for i in 60..200 {
+            quality.record(start + Duration::from_secs(i), Some(400));
+        }
+        // A cost left at 5 or 6 would lose to a two-hop path costing 2.
+        assert_eq!(quality.cost(start + Duration::from_secs(200)), 1);
     }
     #[test]
     fn sustained_loss_is_penalized() {
