@@ -274,24 +274,36 @@ impl OspfRouteTable {
         if self.path_policy.is_empty() {
             return;
         }
-        let peer_of: HashMap<String, PeerId> = snapshot
-            .peer_infos
-            .iter()
-            .filter_map(|p| Some((p.info.hostname.as_ref()?.to_ascii_lowercase(), p.peer_id)))
-            .collect();
+        // A restarted peer gets a new id while its old record lingers, and cloud
+        // hosts often share a hostname, so a name maps to every peer carrying it.
+        let mut peer_of: HashMap<String, Vec<PeerId>> = HashMap::new();
+        for p in &snapshot.peer_infos {
+            if let Some(host) = p.info.hostname.as_ref() {
+                peer_of
+                    .entry(host.to_ascii_lowercase())
+                    .or_default()
+                    .push(p.peer_id);
+            }
+        }
         let mut resolved = HashMap::new();
         for (host, mode) in self.path_policy.iter() {
-            let Some(&peer_id) = peer_of.get(host) else {
+            let Some(peer_ids) = peer_of.get(host) else {
                 continue;
             };
             let mode = match mode {
                 PathMode::Direct => ResolvedPathMode::Direct,
                 PathMode::Relay { via } if via.is_empty() => ResolvedPathMode::Relay(None),
                 PathMode::Relay { via } => ResolvedPathMode::Relay(Some(
-                    via.iter().filter_map(|h| peer_of.get(h).copied()).collect(),
+                    via.iter()
+                        .filter_map(|h| peer_of.get(h))
+                        .flatten()
+                        .copied()
+                        .collect(),
                 )),
             };
-            resolved.insert(peer_id, mode);
+            for &peer_id in peer_ids {
+                resolved.insert(peer_id, mode.clone());
+            }
         }
         *self.resolved_policy.write() = resolved;
     }
@@ -2619,12 +2631,14 @@ impl Debug for PeerRouteServiceImpl {
 impl PeerRouteServiceImpl {
     fn configured_path_policy(context: &ArcPeerContext) -> PathPolicy {
         let flags = context.flags();
-        let (policy, invalid) = PathPolicy::parse(&flags.peer_path_policy);
+        let (policy, invalid) = PathPolicy::for_flags(&flags);
         for entry in invalid {
             tracing::error!(entry, "ignoring invalid peer_path_policy entry");
         }
-        if !policy.is_empty() && !(flags.latency_first || flags.quality_first) {
-            tracing::warn!("peer_path_policy has no effect without latency_first or quality_first");
+        if policy.is_empty() && !flags.peer_path_policy.trim().is_empty() {
+            tracing::warn!(
+                "peer_path_policy has no effect without latency_first or quality_first, or with p2p_only"
+            );
         }
         policy
     }
@@ -6946,5 +6960,31 @@ mod tests {
         assert_eq!(lab.route_at(0), 3);
         lab.table.path_policy = PathPolicy::parse("c=relay").0;
         assert_eq!(lab.route_at(1), 2);
+    }
+
+    #[test]
+    fn a_rule_covers_every_peer_that_carries_the_hostname() {
+        // A restarted relay gets a new peer id while its old record lingers; both
+        // carry the hostname, and the rule must not depend on which one is listed last.
+        let table = OspfRouteTable::with_options(false, PathPolicy::parse("c=relay@r").0);
+        let named = |id: PeerId, name: &str| {
+            let mut p = peer(id);
+            p.info.hostname = Some(name.to_owned());
+            p
+        };
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![named(1, "A"), named(2, "r"), named(3, "c"), named(4, "r")],
+            conn_map: vec![],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        table.resolve_path_policy(&snapshot);
+        let resolved = table.resolved_policy.read();
+        match resolved.get(&3) {
+            Some(ResolvedPathMode::Relay(Some(via))) => {
+                assert!(via.contains(&2) && via.contains(&4), "via = {via:?}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

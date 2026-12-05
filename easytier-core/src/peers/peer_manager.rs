@@ -1510,7 +1510,7 @@ impl PeerManagerCore {
     }
 
     pub fn path_policy(&self) -> crate::peers::path_policy::PathPolicy {
-        crate::peers::path_policy::PathPolicy::parse(&self.context.flags().peer_path_policy).0
+        crate::peers::path_policy::PathPolicy::for_flags(&self.context.flags()).0
     }
 
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {

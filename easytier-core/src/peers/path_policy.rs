@@ -18,6 +18,20 @@ pub struct PathPolicy {
 }
 
 impl PathPolicy {
+    /// The rules that take effect for `flags`. They need the cost-based route
+    /// table, which exists only when `latency_first` or `quality_first` is on and
+    /// `p2p_only` is off (the same condition as the effective `latency_first` in
+    /// `PeerContext`). Elsewhere a rule would still stop direct connections while
+    /// leaving the route table to ignore it, so the policy is empty there.
+    pub fn for_flags(flags: &crate::proto::common::Flags) -> (Self, Vec<String>) {
+        let (policy, invalid) = Self::parse(&flags.peer_path_policy);
+        if (flags.latency_first || flags.quality_first) && !flags.p2p_only {
+            (policy, invalid)
+        } else {
+            (Self::default(), invalid)
+        }
+    }
+
     /// Invalid entries are skipped and returned, so the caller can report them.
     pub fn parse(spec: &str) -> (Self, Vec<String>) {
         let mut modes = HashMap::new();
@@ -79,6 +93,25 @@ impl PathPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_only_take_effect_with_the_cost_based_route_table() {
+        let flags = |latency_first, quality_first, p2p_only| crate::proto::common::Flags {
+            peer_path_policy: "c=relay".to_owned(),
+            latency_first,
+            quality_first,
+            p2p_only,
+            ..Default::default()
+        };
+        for (flags, active) in [
+            (flags(false, false, false), false),
+            (flags(true, false, false), true),
+            (flags(false, true, false), true),
+            (flags(true, true, true), false),
+        ] {
+            assert_eq!(!PathPolicy::for_flags(&flags).0.is_empty(), active);
+        }
+    }
 
     #[test]
     fn parses_modes_case_insensitively() {

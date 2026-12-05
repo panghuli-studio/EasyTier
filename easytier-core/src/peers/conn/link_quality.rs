@@ -11,6 +11,8 @@ const MIN_SAMPLES: usize = 5;
 const DEAD_AFTER_FAILURES: usize = 5;
 // One-sided 95% confidence, so a handful of lost probes cannot move the cost.
 const WILSON_Z: f64 = 1.64;
+// Loss up to this fraction costs nothing (Palo Alto's default loss threshold).
+const LOSS_TOLERANCE: f64 = 0.01;
 // RFC 9616 smoothing constant for RTT: weight of the previous value.
 const RTT_SMOOTHING: f64 = 0.836;
 pub(crate) const UNKNOWN_COST: i32 = 30_000;
@@ -105,7 +107,9 @@ impl LinkQuality {
         // rather than multiplying a sub-millisecond RTT by the success ratio.
         // Using the lower confidence bound of the loss rate keeps equal, low
         // random loss on every path from flapping the route.
-        let loss = loss_lower_bound(failures, self.samples.len());
+        // Without a tolerance, the lower bound after one lost probe (0.3%) is still
+        // 6 ms, which exceeds the whole cost of a sub-millisecond link.
+        let loss = (loss_lower_bound(failures, self.samples.len()) - LOSS_TOLERANCE).max(0.0);
         let penalty = (2000.0 * loss / (1.0 - loss)) as u64;
         let cost = (latency_ms + penalty).min(UNKNOWN_COST as u64) as i32;
         if !material_change(self.published, cost) {
@@ -220,6 +224,23 @@ mod tests {
         assert_eq!(quality.cost(start + Duration::from_secs(200)), 1);
     }
     #[test]
+    fn one_lost_probe_does_not_move_a_submillisecond_link() {
+        let start = Instant::now();
+        let mut quality = LinkQuality::default();
+        for i in 0..60 {
+            quality.record(start + Duration::from_secs(i), Some(500));
+        }
+        quality.record(start + Duration::from_secs(60), None);
+        let mut worst = 0;
+        for i in 61..120 {
+            quality.record(start + Duration::from_secs(i), Some(500));
+            worst = worst.max(quality.cost(start + Duration::from_secs(i)));
+        }
+        // A two-hop path costs 2; one failure must not make this link lose to it.
+        assert!(worst <= 1, "cost rose to {worst} after one lost probe");
+    }
+
+    #[test]
     fn sustained_loss_is_penalized() {
         let start = Instant::now();
         let mut quality = LinkQuality::default();
@@ -229,7 +250,8 @@ mod tests {
                 if i % 10 == 0 { None } else { Some(50_000) },
             );
         }
-        assert!(quality.cost(start + Duration::from_secs(120)) > 50 + 100);
+        // Must lose to a clean two-hop path of two 50 ms legs.
+        assert!(quality.cost(start + Duration::from_secs(120)) > 100);
     }
     #[test]
     fn requires_samples_and_confirmations_and_ignores_small_jitter() {
