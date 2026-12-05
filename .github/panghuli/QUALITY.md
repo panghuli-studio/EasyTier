@@ -10,7 +10,7 @@ Cost is `max(1, smoothed_RTT_ms) + 2000 * p / (1 - p)`, capped at 30000, where t
 
 A new cost must differ from the published one by at least `max(1, published_cost / 5)` and 3 consecutive estimates must agree on the direction of the change before it is published. The floor is 1 ms because costs are whole milliseconds: a larger floor left a recovered link published at 5 while its two-hop alternative cost 2. Small changes keep the previous cost. This is hysteresis on each edge cost.
 
-Route selection adds hysteresis per destination: the previous first hop is kept unless its path is dead (cost at least 30000 or no longer connected) or the new path is more than 10% cheaper and the last switch to that destination was at least 15 seconds ago. Both numbers are the ones Fortinet SD-WAN (link-cost-threshold) and ZeroTier bonding (optimize threshold and interval) use. Only the cost-based table is affected, and only when `quality_first` is on.
+Route selection adds hysteresis per destination: the previous first hop is kept unless its path is dead (cost at least 30000 or no longer connected) or the new path is more than 10% cheaper and the last switch to that destination was at least 15 seconds ago. The previous hop is also dropped at once when that hop's own best path to the destination runs back through this node, because holding on to it would bounce packets between the two nodes. Both numbers are the ones Fortinet SD-WAN (link-cost-threshold) and ZeroTier bonding (optimize threshold and interval) use. Only the cost-based table is affected, and only when `quality_first` is on.
 
 ## Per-peer path rules
 

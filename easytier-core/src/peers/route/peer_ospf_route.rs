@@ -567,6 +567,7 @@ impl OspfRouteTable {
             .map(|(idx, id)| (*id, idx))
             .collect();
         let mut constrained = HashMap::new();
+        let mut from_old_hop = HashMap::new();
         let dsts: Vec<NodeIndex> = next_hops.keys().copied().collect();
         for dst in dsts {
             if dst == start {
@@ -595,13 +596,26 @@ impl OspfRouteTable {
             };
             let new_cost = costs[&dst];
             let dead = old_cost >= crate::peers::conn::link_quality::UNKNOWN_COST as usize;
+            // If the old hop's own best path to `dst` runs through us, keeping it
+            // would bounce packets between the two of us for the whole hold time.
+            let routes_back = graph
+                .edges_connecting(start, old_hop)
+                .map(|e| *e.weight())
+                .min()
+                .is_some_and(|first_leg| {
+                    from_old_hop
+                        .entry(old_hop)
+                        .or_insert_with(|| dijkstra(graph, old_hop, None, |e| *e.weight()))
+                        .get(&dst)
+                        .is_some_and(|best| *best < old_cost.saturating_sub(first_leg))
+                });
             let clearly_cheaper = new_cost.saturating_mul(100)
                 < old_cost.saturating_mul(100 - PATH_SWITCH_MARGIN_PERCENT);
             let waited = self
                 .last_switch
                 .get(&dst_peer)
                 .is_none_or(|at| now.duration_since(*at) >= PATH_SWITCH_MIN_INTERVAL);
-            if dead || (clearly_cheaper && waited) {
+            if dead || routes_back || (clearly_cheaper && waited) {
                 self.last_switch.insert(dst_peer, now);
             } else {
                 costs.insert(dst, old_cost);
@@ -6895,5 +6909,19 @@ mod tests {
         assert_eq!(lab.route_at(0), 3);
         let mut lab = HysteresisLab::new(100, 10);
         assert_eq!(lab.route_at(0), 2);
+    }
+
+    #[test]
+    fn path_hysteresis_never_keeps_a_next_hop_that_routes_back_through_us() {
+        // Peer 1 reaches 3 directly or through 2. Peer 2's own best path to 3
+        // is through peer 1 whenever 1-3 is cheap, so holding on to 2 would
+        // bounce packets between the two for the whole hold time.
+        let mut lab = HysteresisLab::new(20, 1);
+        lab.costs.set(2, 3, 50);
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 3, 100);
+        assert_eq!(lab.route_at(1), 2);
+        lab.costs.set(1, 3, 20);
+        assert_eq!(lab.route_at(6), 3);
     }
 }
