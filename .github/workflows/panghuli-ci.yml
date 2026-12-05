@@ -37,6 +37,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs
       - run: 'cargo test --locked -p easytier-core --lib peers::'
+      - run: cargo test --locked -p easytier-proto --lib quality_wire_tests
+      - run: cargo test --locked -p easytier --bin easytier-cli
       - run: cargo clippy --locked -p easytier-core --lib
 
   native:
@@ -61,7 +63,7 @@ jobs:
           strip target/quality-image/*
           docker build -f .github/panghuli/Dockerfile.lab -t easytier-quality:ci target/quality-image
           sudo modprobe tun
-          python3 .github/panghuli/quality-lab.py easytier-quality:ci | tee quality-results.json
+          python3 .github/panghuli/quality-lab.py easytier-quality:ci --quality | tee quality-results.json
       - uses: actions/upload-artifact@v5
         if: always()
         with:

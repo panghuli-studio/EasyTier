@@ -307,6 +307,7 @@ pub struct PeerConn {
     pub(super) fast_ping: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
+    quality: Arc<parking_lot::Mutex<super::link_quality::LinkQuality>>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
 
@@ -419,6 +420,7 @@ impl PeerConn {
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            quality: Arc::new(parking_lot::Mutex::new(Default::default())),
             liveness,
             fec,
 
@@ -1456,6 +1458,9 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        if self.context.flags().quality_first && !self.context.flags().p2p_only {
+            pingpong.quality = Some(self.quality.clone());
+        }
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;
@@ -1558,6 +1563,25 @@ impl PeerConn {
         self.latency_stats.record_latency(latency_us);
     }
 
+    pub(crate) fn route_cost(&self) -> Option<i32> {
+        (self.context.flags().quality_first && !self.context.flags().p2p_only)
+            .then(|| self.quality.lock().cost(std::time::Instant::now()))
+    }
+
+    pub(crate) fn quality_sequence(&self) -> Option<u64> {
+        self.route_cost().map(|_| self.quality.lock().sequence())
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_quality_for_test(&self, probes: &[Option<u64>]) {
+        let start = std::time::Instant::now() - Duration::from_secs(probes.len() as u64);
+        for (index, probe) in probes.iter().enumerate() {
+            self.quality
+                .lock()
+                .record(start + Duration::from_secs(index as u64 + 1), *probe);
+        }
+    }
+
     pub fn get_stats(&self) -> PeerConnStats {
         PeerConnStats {
             latency_us: self.latency_stats.get_latency_us(),
@@ -1646,9 +1670,16 @@ mod tests {
 
     #[tokio::test]
     async fn latency_first_keeps_idle_route_candidates_fresh() {
-        for (latency_first, p2p_only) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for (latency_first, p2p_only, quality_first) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
             for origin in [
                 PeerConnectionOrigin::Manual,
                 PeerConnectionOrigin::Direct,
@@ -1661,6 +1692,7 @@ mod tests {
                 let flags = easytier_proto::common::Flags {
                     latency_first,
                     p2p_only,
+                    quality_first,
                     ..Default::default()
                 };
                 let context = NoopPeerContext::default().with_flags(flags);
@@ -1674,7 +1706,7 @@ mod tests {
                 assert_eq!(
                     conn.max_ping_interval(),
                     Duration::from_secs(
-                        if (latency_first && !p2p_only)
+                        if ((latency_first || quality_first) && !p2p_only)
                             || matches!(origin, PeerConnectionOrigin::TcpHolePunch)
                         {
                             1

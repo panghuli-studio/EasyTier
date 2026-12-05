@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{EdgeFiltered, EdgeRef, IntoNodeReferences},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -35,6 +35,7 @@ use crate::{
     config::PeerId,
     config::peers::PeerGroupIdentity,
     foundation::small_map_shard_amount,
+    peers::path_policy::{PathMode, PathPolicy},
     peers::{
         PeerPacketFilter,
         context::{
@@ -84,6 +85,12 @@ pub type Version = u32;
 
 // the cost (latency between two peers) is i32, i32::MAX is large enough.
 const AVOID_RELAY_COST: usize = i32::MAX as usize;
+// A challenger path must be this much cheaper than the incumbent, and the last
+// switch to this destination at least this long ago, before quality-first
+// routing moves traffic. Fortinet SD-WAN and ZeroTier bonding use the same
+// 10% margin; ZeroTier waits 15 s between optimizations.
+const PATH_SWITCH_MARGIN_PERCENT: usize = 10;
+const PATH_SWITCH_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Check if `child` CIDR is a subset of `parent` CIDR.
 /// Returns true if `child` is contained within `parent`, or if they are equal.
@@ -224,6 +231,17 @@ pub struct OspfRouteTable {
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
     cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
     next_hop_map_version: AtomicVersion,
+    path_hysteresis: bool,
+    last_switch: DashMap<PeerId, Instant>,
+    path_policy: PathPolicy,
+    resolved_policy: RwLock<HashMap<PeerId, ResolvedPathMode>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedPathMode {
+    Direct,
+    // `None` accepts any relay; `Some` lists the peers allowed as first hop.
+    Relay(Option<HashSet<PeerId>>),
 }
 
 impl OspfRouteTable {
@@ -237,6 +255,113 @@ impl OspfRouteTable {
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
+            path_hysteresis: false,
+            last_switch: DashMap::with_shard_amount(small_map_shard_amount()),
+            path_policy: PathPolicy::default(),
+            resolved_policy: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_options(path_hysteresis: bool, path_policy: PathPolicy) -> Self {
+        Self {
+            path_hysteresis,
+            path_policy,
+            ..Self::new()
+        }
+    }
+
+    fn resolve_path_policy(&self, snapshot: &OspfRouteSnapshot) {
+        if self.path_policy.is_empty() {
+            return;
+        }
+        // A restarted peer gets a new id while its old record lingers, and cloud
+        // hosts often share a hostname, so a name maps to every peer carrying it.
+        let mut peer_of: HashMap<String, Vec<PeerId>> = HashMap::new();
+        for p in &snapshot.peer_infos {
+            if let Some(host) = p.info.hostname.as_ref() {
+                peer_of
+                    .entry(host.to_ascii_lowercase())
+                    .or_default()
+                    .push(p.peer_id);
+            }
+        }
+        let mut resolved = HashMap::new();
+        for (host, mode) in self.path_policy.iter() {
+            let Some(peer_ids) = peer_of.get(host) else {
+                continue;
+            };
+            let mode = match mode {
+                PathMode::Direct => ResolvedPathMode::Direct,
+                PathMode::Relay { via } if via.is_empty() => ResolvedPathMode::Relay(None),
+                PathMode::Relay { via } => ResolvedPathMode::Relay(Some(
+                    via.iter()
+                        .filter_map(|h| peer_of.get(h))
+                        .flatten()
+                        .copied()
+                        .collect(),
+                )),
+            };
+            for &peer_id in peer_ids {
+                resolved.insert(peer_id, mode.clone());
+            }
+        }
+        *self.resolved_policy.write() = resolved;
+    }
+
+    // Overrides the automatic result for peers that have an explicit rule. A
+    // destination that cannot satisfy its rule is left unreachable on purpose.
+    fn apply_path_policy(
+        &self,
+        graph: &PeerGraph,
+        start: NodeIndex,
+        costs: &mut HashMap<NodeIndex, usize>,
+        next_hops: &mut HashMap<NodeIndex, (NodeIndex, usize)>,
+    ) {
+        let resolved = self.resolved_policy.read();
+        if resolved.is_empty() {
+            return;
+        }
+        let node_of: HashMap<PeerId, NodeIndex> = graph
+            .node_references()
+            .map(|(idx, id)| (*id, idx))
+            .collect();
+        for (peer_id, mode) in resolved.iter() {
+            let Some(&dst) = node_of.get(peer_id) else {
+                continue;
+            };
+            if dst == start {
+                continue;
+            }
+            let chosen = match mode {
+                ResolvedPathMode::Direct => graph
+                    .edges_connecting(start, dst)
+                    .map(|e| *e.weight())
+                    .min()
+                    .map(|cost| (cost, (dst, 1))),
+                ResolvedPathMode::Relay(via) => {
+                    let relays_only = EdgeFiltered::from_fn(graph, |e| {
+                        e.source() != start
+                            || (e.target() != dst
+                                && via.as_ref().is_none_or(|v| v.contains(&graph[e.target()])))
+                    });
+                    let (path_costs, path_hops) =
+                        dijkstra_with_first_hop(&relays_only, start, |e| *e.weight());
+                    path_costs
+                        .get(&dst)
+                        .zip(path_hops.get(&dst))
+                        .map(|(cost, hop)| (*cost, *hop))
+                }
+            };
+            match chosen {
+                Some((cost, hop)) => {
+                    costs.insert(dst, cost);
+                    next_hops.insert(dst, hop);
+                }
+                None => {
+                    costs.remove(&dst);
+                    next_hops.remove(&dst);
+                }
+            }
         }
     }
 
@@ -369,6 +494,8 @@ impl OspfRouteTable {
         });
 
         shrink_dashmap(&self.peer_infos, None);
+        self.last_switch
+            .retain(|peer_id, _| self.next_hop_map.contains_key(peer_id));
         shrink_dashmap(&self.next_hop_map, None);
         shrink_dashmap(&self.suppressed_peer_ids, None);
         shrink_dashmap(&self.ipv4_peer_id_map, None);
@@ -432,6 +559,89 @@ impl OspfRouteTable {
         start_node: &NodeIndex,
         version: Version,
     ) {
+        self.gen_next_hop_map_with_least_cost_at(graph, start_node, version, Instant::now());
+    }
+
+    // Moves a destination off its previous first hop only when that path is
+    // unusable, or the new path is clearly cheaper and the last switch is old
+    // enough. Otherwise random cost noise flips the route back and forth.
+    fn apply_path_hysteresis(
+        &self,
+        graph: &PeerGraph,
+        start: NodeIndex,
+        version: Version,
+        now: Instant,
+        costs: &mut HashMap<NodeIndex, usize>,
+        next_hops: &mut HashMap<NodeIndex, (NodeIndex, usize)>,
+    ) {
+        let node_of: HashMap<PeerId, NodeIndex> = graph
+            .node_references()
+            .map(|(idx, id)| (*id, idx))
+            .collect();
+        let mut constrained = HashMap::new();
+        let mut from_old_hop = HashMap::new();
+        let dsts: Vec<NodeIndex> = next_hops.keys().copied().collect();
+        for dst in dsts {
+            if dst == start {
+                continue;
+            }
+            let (new_hop, _) = next_hops[&dst];
+            let dst_peer = graph[dst];
+            if self.resolved_policy.read().contains_key(&dst_peer) {
+                continue;
+            }
+            let Some(old) = self.next_hop_map.get(&dst_peer).map(|x| *x) else {
+                continue;
+            };
+            if old.version >= version || old.next_hop_peer_id == graph[new_hop] {
+                continue;
+            }
+            let Some(&old_hop) = node_of.get(&old.next_hop_peer_id) else {
+                self.last_switch.insert(dst_peer, now);
+                continue;
+            };
+            let (old_costs, old_hops) = constrained.entry(old_hop).or_insert_with(|| {
+                let only_old_hop =
+                    EdgeFiltered::from_fn(graph, |e| e.source() != start || e.target() == old_hop);
+                dijkstra_with_first_hop(&only_old_hop, start, |e| *e.weight())
+            });
+            let Some(&old_cost) = old_costs.get(&dst) else {
+                self.last_switch.insert(dst_peer, now);
+                continue;
+            };
+            let new_cost = costs[&dst];
+            let dead = old_cost >= crate::peers::conn::link_quality::UNKNOWN_COST as usize;
+            // Feasibility condition (as in EIGRP): hold the old hop only if its own
+            // best distance to `dst` is strictly smaller than ours. Otherwise two
+            // neighbours that both hold each other bounce packets for the whole hold
+            // time, and no condition on a single node's view can rule that out.
+            let infeasible = from_old_hop
+                .entry(old_hop)
+                .or_insert_with(|| dijkstra(graph, old_hop, None, |e| *e.weight()))
+                .get(&dst)
+                .is_none_or(|best| *best >= new_cost);
+            let clearly_cheaper = new_cost.saturating_mul(100)
+                < old_cost.saturating_mul(100 - PATH_SWITCH_MARGIN_PERCENT);
+            let waited = self
+                .last_switch
+                .get(&dst_peer)
+                .is_none_or(|at| now.duration_since(*at) >= PATH_SWITCH_MIN_INTERVAL);
+            if dead || infeasible || (clearly_cheaper && waited) {
+                self.last_switch.insert(dst_peer, now);
+            } else {
+                costs.insert(dst, old_cost);
+                next_hops.insert(dst, old_hops[&dst]);
+            }
+        }
+    }
+
+    fn gen_next_hop_map_with_least_cost_at(
+        &self,
+        graph: &PeerGraph,
+        start_node: &NodeIndex,
+        version: Version,
+        now: Instant,
+    ) {
         if graph.node_weight(*start_node).is_none() {
             tracing::warn!(
                 ?start_node,
@@ -440,7 +650,19 @@ impl OspfRouteTable {
             );
             return;
         }
-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        let (mut costs, mut next_hops) =
+            dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        self.apply_path_policy(graph, *start_node, &mut costs, &mut next_hops);
+        if self.path_hysteresis {
+            self.apply_path_hysteresis(
+                graph,
+                *start_node,
+                version,
+                now,
+                &mut costs,
+                &mut next_hops,
+            );
+        }
 
         for (dst, (next_hop, path_len)) in next_hops.iter() {
             let info = OspfNextHopInfo {
@@ -471,6 +693,7 @@ impl OspfRouteTable {
         cost_calc: &T,
     ) {
         let version = snapshot.version;
+        self.resolve_path_policy(snapshot);
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
@@ -2406,6 +2629,20 @@ impl Debug for PeerRouteServiceImpl {
 
 #[allow(dead_code)]
 impl PeerRouteServiceImpl {
+    fn configured_path_policy(context: &ArcPeerContext) -> PathPolicy {
+        let flags = context.flags();
+        let (policy, invalid) = PathPolicy::for_flags(&flags);
+        for entry in invalid {
+            tracing::error!(entry, "ignoring invalid peer_path_policy entry");
+        }
+        if policy.is_empty() && !flags.peer_path_policy.trim().is_empty() {
+            tracing::warn!(
+                "peer_path_policy has no effect without latency_first or quality_first, or with p2p_only"
+            );
+        }
+        policy
+    }
+
     fn new(my_peer_id: PeerId, context: ArcPeerContext) -> Self {
         PeerRouteServiceImpl {
             my_peer_id,
@@ -2420,7 +2657,10 @@ impl PeerRouteServiceImpl {
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
-            route_table_with_cost: OspfRouteTable::new(),
+            route_table_with_cost: OspfRouteTable::with_options(
+                context.flags().quality_first && !context.flags().p2p_only,
+                Self::configured_path_policy(&context),
+            ),
             foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
 
@@ -6520,5 +6760,231 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[derive(Default)]
+    struct FixedCosts(std::sync::Mutex<HashMap<(PeerId, PeerId), i32>>);
+
+    impl FixedCosts {
+        fn set(&self, a: PeerId, b: PeerId, cost: i32) {
+            let mut costs = self.0.lock().unwrap();
+            costs.insert((a, b), cost);
+            costs.insert((b, a), cost);
+        }
+    }
+
+    impl RouteCostCalculatorInterface for FixedCosts {
+        fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+            self.0.lock().unwrap()[&(src, dst)]
+        }
+    }
+
+    // Peer 1 reaches peer 3 directly or through relay peer 2.
+    struct HysteresisLab {
+        table: OspfRouteTable,
+        costs: FixedCosts,
+        version: Version,
+        start: Instant,
+        direct_connected: bool,
+    }
+
+    impl HysteresisLab {
+        fn new(direct: i32, relay_leg: i32) -> Self {
+            let costs = FixedCosts::default();
+            costs.set(1, 3, direct);
+            costs.set(1, 2, relay_leg);
+            costs.set(2, 3, relay_leg);
+            Self {
+                table: OspfRouteTable::with_options(true, PathPolicy::default()),
+                costs,
+                version: 0,
+                start: Instant::now(),
+                direct_connected: true,
+            }
+        }
+
+        fn with_policy(mut self, spec: &str) -> Self {
+            self.table = OspfRouteTable::with_options(false, PathPolicy::parse(spec).0);
+            self
+        }
+
+        fn route_at(&mut self, secs: u64) -> PeerId {
+            self.route_opt_at(secs).unwrap()
+        }
+
+        fn route_opt_at(&mut self, secs: u64) -> Option<PeerId> {
+            self.version += 1;
+            let named = |id: PeerId, name: &str| {
+                let mut p = peer(id);
+                p.info.hostname = Some(name.to_owned());
+                p
+            };
+            let snapshot = OspfRouteSnapshot {
+                peer_infos: vec![named(1, "A"), named(2, "b"), named(3, "c")],
+                conn_map: if self.direct_connected {
+                    vec![
+                        connected(1, [2, 3]),
+                        connected(2, [1, 3]),
+                        connected(3, [1, 2]),
+                    ]
+                } else {
+                    vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])]
+                },
+                suppressed_peer_ids: BTreeSet::new(),
+                version: self.version,
+            };
+            self.table.resolve_path_policy(&snapshot);
+            let (graph, start_node) = OspfRouteTable::build_peer_graph_from_snapshot(
+                1,
+                &snapshot,
+                &snapshot.lookup(),
+                &self.costs,
+            );
+            self.table.gen_next_hop_map_with_least_cost_at(
+                &graph,
+                &start_node,
+                self.version,
+                self.start + Duration::from_secs(secs),
+            );
+            self.table.get_next_hop(3).map(|hop| hop.next_hop_peer_id)
+        }
+    }
+
+    #[test]
+    fn path_hysteresis_ignores_gains_inside_the_margin() {
+        let mut lab = HysteresisLab::new(100, 60);
+        assert_eq!(lab.route_at(0), 3);
+        // Relay costs 95, only 5% below the direct path's 100.
+        lab.costs.set(1, 2, 48);
+        lab.costs.set(2, 3, 47);
+        assert_eq!(lab.route_at(60), 3);
+        // Relay costs 80, 20% below.
+        lab.costs.set(1, 2, 40);
+        lab.costs.set(2, 3, 40);
+        assert_eq!(lab.route_at(61), 2);
+    }
+
+    #[test]
+    fn path_hysteresis_waits_between_switches_but_not_for_a_dead_path() {
+        let mut lab = HysteresisLab::new(100, 60);
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 2, 40);
+        lab.costs.set(2, 3, 40);
+        assert_eq!(lab.route_at(10), 2);
+        // The direct path becomes clearly cheaper again, but 15 s have not passed.
+        lab.costs.set(1, 3, 50);
+        assert_eq!(lab.route_at(20), 2);
+        assert_eq!(lab.route_at(25), 3);
+        // A link with no usable probes switches immediately.
+        lab.costs
+            .set(1, 3, crate::peers::conn::link_quality::UNKNOWN_COST);
+        assert_eq!(lab.route_at(26), 2);
+    }
+
+    #[test]
+    fn without_hysteresis_a_small_gain_switches_at_once() {
+        let mut lab = HysteresisLab::new(100, 60);
+        lab.table = OspfRouteTable::new();
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 2, 48);
+        lab.costs.set(2, 3, 47);
+        assert_eq!(lab.route_at(1), 2);
+    }
+
+    #[test]
+    fn relay_rule_avoids_a_cheaper_direct_path() {
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay");
+        assert_eq!(lab.route_at(0), 2);
+    }
+
+    #[test]
+    fn relay_rule_can_name_the_allowed_relays() {
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay@B");
+        assert_eq!(lab.route_at(0), 2);
+        let mut lab = HysteresisLab::new(20, 30).with_policy("c=relay@elsewhere");
+        assert_eq!(lab.route_opt_at(0), None);
+    }
+
+    #[test]
+    fn direct_rule_never_uses_a_relay() {
+        let mut lab = HysteresisLab::new(100, 10).with_policy("c=direct");
+        assert_eq!(lab.route_at(0), 3);
+        lab.direct_connected = false;
+        assert_eq!(lab.route_opt_at(1), None);
+    }
+
+    #[test]
+    fn peers_without_a_rule_stay_automatic() {
+        let mut lab = HysteresisLab::new(100, 10).with_policy("other=direct");
+        assert_eq!(lab.route_at(0), 2);
+        let mut lab = HysteresisLab::new(100, 10).with_policy("c=direct");
+        lab.direct_connected = true;
+        assert_eq!(lab.route_at(0), 3);
+        let mut lab = HysteresisLab::new(100, 10);
+        assert_eq!(lab.route_at(0), 2);
+    }
+
+    #[test]
+    fn path_hysteresis_never_keeps_a_next_hop_that_routes_back_through_us() {
+        // Peer 1 reaches 3 directly or through 2. Peer 2's own best path to 3
+        // is through peer 1 whenever 1-3 is cheap, so holding on to 2 would
+        // bounce packets between the two for the whole hold time.
+        let mut lab = HysteresisLab::new(20, 1);
+        lab.costs.set(2, 3, 50);
+        assert_eq!(lab.route_at(0), 3);
+        lab.costs.set(1, 3, 100);
+        assert_eq!(lab.route_at(1), 2);
+        lab.costs.set(1, 3, 20);
+        assert_eq!(lab.route_at(6), 3);
+    }
+
+    #[test]
+    fn path_hysteresis_keeps_only_hops_that_are_closer_to_the_destination() {
+        // Node 1 routes to 3 through 2. Both of them then see the direct links to
+        // 3 settle at the same cost: 2's own best path is the direct link (12), no
+        // closer than ours, so if 2 also held on to its old hop (us) the two would
+        // send each other's packets back and forth.
+        let mut lab = HysteresisLab::new(50, 1);
+        lab.costs.set(2, 3, 10);
+        assert_eq!(lab.route_at(0), 2);
+        lab.costs.set(1, 3, 12);
+        lab.costs.set(2, 3, 12);
+        assert_eq!(lab.route_at(1), 3);
+    }
+
+    #[test]
+    fn hysteresis_does_not_override_a_path_rule() {
+        // A rule that resolves after the route was chosen (here: set after the
+        // first route) must win over the held direct hop at once.
+        let mut lab = HysteresisLab::new(20, 30);
+        assert_eq!(lab.route_at(0), 3);
+        lab.table.path_policy = PathPolicy::parse("c=relay").0;
+        assert_eq!(lab.route_at(1), 2);
+    }
+
+    #[test]
+    fn a_rule_covers_every_peer_that_carries_the_hostname() {
+        // A restarted relay gets a new peer id while its old record lingers; both
+        // carry the hostname, and the rule must not depend on which one is listed last.
+        let table = OspfRouteTable::with_options(false, PathPolicy::parse("c=relay@r").0);
+        let named = |id: PeerId, name: &str| {
+            let mut p = peer(id);
+            p.info.hostname = Some(name.to_owned());
+            p
+        };
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![named(1, "A"), named(2, "r"), named(3, "c"), named(4, "r")],
+            conn_map: vec![],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        table.resolve_path_policy(&snapshot);
+        let resolved = table.resolved_policy.read();
+        match resolved.get(&3) {
+            Some(ResolvedPathMode::Relay(Some(via))) => {
+                assert!(via.contains(&2) && via.contains(&4), "via = {via:?}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

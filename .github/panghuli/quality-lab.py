@@ -7,6 +7,7 @@ import sys
 import time
 
 image = sys.argv[1]
+quality_first = "--quality" in sys.argv[2:]
 prefix = "et-quality-" + secrets.token_hex(4)
 network = prefix + "-net"
 nodes = {name: prefix + "-" + name for name in ["a", "b", "hub"]}
@@ -28,9 +29,9 @@ def tool(node, *args):
     )
 
 
-def wait_route(target):
+def wait_route(target, deadline=60):
     start = time.monotonic()
-    while time.monotonic() - start < 30:
+    while time.monotonic() - start < deadline:
         try:
             rows = json.loads(run("docker", "exec", nodes["a"], "easytier-cli", "-o", "json", "route"))
         except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
@@ -75,7 +76,8 @@ try:
             "--ipv6", overlay, "--hostname", nodes[name], "--dev-name", "et0",
             "--mtu", "1428", "--listeners", "udp://0.0.0.0:11010",
             "--stun-servers", "--stun-servers-v6", "--disable-upnp", "true",
-            "--disable-tcp-hole-punching", "true", "--latency-first", "true", *peers,
+            "--disable-tcp-hole-punching", "true", "--latency-first", "true",
+            *(["--quality-first", "true"] if quality_first else []), *peers,
         )
     wait_route("DIRECT")
     for node, destination in [("a", "172.29.237.22"), ("b", "172.29.237.21")]:
@@ -91,7 +93,19 @@ try:
     for node in ["a", "b"]:
         tool(node, "tc", "qdisc", "del", "dev", "eth0", "root")
     direct_seconds = wait_route("DIRECT")
-    print(json.dumps({"relay_seconds": relay_seconds, "restored_direct_seconds": direct_seconds,
+    loss_result = None
+    if quality_first:
+        for node, destination in [("a", "172.29.237.22"), ("b", "172.29.237.21")]:
+            tool(node, "tc", "qdisc", "replace", "dev", "eth0", "root", "handle", "1:", "prio", "bands", "3")
+            tool(node, "tc", "qdisc", "replace", "dev", "eth0", "parent", "1:3", "handle", "30:", "netem", "loss", "30%")
+            tool(node, "tc", "filter", "add", "dev", "eth0", "protocol", "ip", "parent", "1:", "prio", "1", "u32", "match", "ip", "dst", destination + "/32", "flowid", "1:3")
+        loss_seconds = wait_route(nodes["hub"])
+        time.sleep(20)
+        loss_ping = ping()
+        for node in ["a", "b"]:
+            tool(node, "tc", "qdisc", "del", "dev", "eth0", "root")
+        loss_result = {"relay_seconds": loss_seconds, "relay_ping": loss_ping, "recover_seconds": wait_route("DIRECT", 180)}
+    print(json.dumps({"loss_result": loss_result, "relay_seconds": relay_seconds, "restored_direct_seconds": direct_seconds,
                       "relay_ping": relay_ping, "direct_ping": ping()}, indent=2))
 finally:
     with open(os.environ.get("QUALITY_EVENTS", "quality-events.json"), "w") as output:
