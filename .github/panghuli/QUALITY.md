@@ -56,6 +56,8 @@ Use numeric UDP STUN servers or DNS that returns their real addresses when a pro
 
 ## Lab failure evidence
 
+`panghuli-windows.yml` builds only the native Windows x64 candidate. Its manual input must be a full source commit; checkout and the archive's `build-info.json` record the actual commit, tree, lockfile, toolchain, target, features and executable hashes. It uses the same MSVC target and mimalloc feature as the existing core build, with the candidate's Rust 1.98.1 toolchain. The archive is retained before native UDP and instance-configuration tests, so archive availability alone is not a successful test result or a deployment approval.
+
 The native CI job pulls its pinned public base image with an isolated, empty Docker client configuration. It saves the executable archive, build commit and SHA-256 checksums before running the container scenarios, so a later lab failure does not discard a successful compilation. A binary artifact proves the build only; the native job and aggregate build check still fail when the quality scenarios fail.
 
 `quality-lab.py` records wall-clock timestamps, each awaited next hop and the queue statistics immediately before removing an impairment. Its route deadlines and acceptance checks are unchanged. Container logs trace only the Ping/Pong sampler above warning level, so failed probes can be correlated with queue removal and route-cost changes.
