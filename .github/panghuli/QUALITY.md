@@ -2,7 +2,7 @@
 
 `quality_first = true` enables latency-first forwarding and sampling unless `p2p_only` is set. It is off by default. Foreign networks retain the upstream sampling policy; the parent setting is not inherited by tenants.
 
-The policy measures **matching Ping/Pong round-trip failures**, not an estimate of all data-packet loss. Liveness echoes preserve upstream connection liveness but count as failed quality probes. TCP retransmissions are generally reflected in RTT rather than probe loss.
+The policy measures **matching Ping/Pong round-trip failures**, not an estimate of all data-packet loss. In quality mode, an early liveness echo preserves connection liveness while the sampler continues waiting for the matching Pong within the original two-second response deadline. Only an echo without a timely matching Pong counts as a failed quality probe. The echo cannot supply an RTT sample. Default mode still accepts the echo immediately. TCP retransmissions are generally reflected in RTT rather than probe loss.
 
 Each connection keeps at most 60 probes from the last 90 seconds. A usable estimate requires 5 samples and at least one Pong, and the first publication also needs 3 agreeing estimates, so a new link reports a cost after about 7 probes. Five consecutive failed probes mark the link dead at once (unknown cost 30000), as Fortinet SD-WAN does. No update for 6 seconds, or insufficient samples, gives an unknown cost of 30000. RTT samples and the existing latency display remain unchanged.
 
