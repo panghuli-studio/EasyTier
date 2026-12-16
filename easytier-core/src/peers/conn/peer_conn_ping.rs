@@ -492,6 +492,61 @@ mod tests {
         assert_eq!(elapsed, Duration::ZERO);
     }
 
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn echoed_liveness_survives_a_lagged_pong_receiver() {
+        use crate::tunnel::filter::TunnelFilter;
+
+        let liveness = PeerConnLiveness::new();
+        liveness.set_enabled(true);
+        let (transport, _remote) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(transport, None);
+        let (ctrl_sender, mut receiver) = broadcast::channel(1);
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender.clone(),
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            liveness.clone(),
+            Duration::from_secs(1),
+        );
+        pinger.quality = Some(Arc::new(parking_lot::Mutex::new(
+            super::super::link_quality::LinkQuality::default(),
+        )));
+        let token = liveness.start_probe().unwrap();
+        let replies = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let mut echo = ZCPacket::new_with_payload(b"business traffic");
+            echo.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+            echo.mut_peer_manager_header()
+                .unwrap()
+                .set_liveness_echo(token);
+            assert!(liveness.after_received(Ok(echo)).is_some());
+            crate::foundation::time::sleep(Duration::from_millis(10)).await;
+            for seq in [100, 101] {
+                let mut pong = PeerConnPinger::new_ping_packet(2, 1, seq);
+                pong.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+                ctrl_sender.send(pong).unwrap();
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let response = timeout(
+            Duration::from_secs(3),
+            pinger.do_pingpong_once(&mut receiver, 7, Some(token)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(response, PingResponse::LivenessEcho));
+        assert_eq!(started.elapsed(), Duration::from_millis(10));
+        replies.await.unwrap();
+    }
+
     #[tokio::test]
     async fn pong_latency_includes_waiting_for_send_queue_capacity() {
         use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
