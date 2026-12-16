@@ -61,11 +61,18 @@ jobs:
           import json
           import os
           import pathlib
+          import shutil
           import subprocess
           import zipfile
 
           root = pathlib.Path('target/x86_64-pc-windows-msvc/release')
           files = ['easytier-core.exe', 'easytier-cli.exe']
+          runtime = sorted(pathlib.Path('easytier/third_party/x86_64').glob('*.dll')) + sorted(pathlib.Path('easytier/third_party/x86_64').glob('*.sys'))
+          for source in runtime:
+              shutil.copy2(source, root / source.name)
+              if source.suffix == '.dll':
+                  shutil.copy2(source, root / 'deps' / source.name)
+              files.append(source.name)
           info = {
               'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'source_tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
@@ -88,6 +95,22 @@ jobs:
         with:
           name: binaries-windows-x64
           path: candidate-windows-x64.zip
+      - name: Require a self-contained native package
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import zipfile
+
+          with tempfile.TemporaryDirectory() as directory:
+              root = pathlib.Path(directory)
+              with zipfile.ZipFile('candidate-windows-x64.zip') as archive:
+                  archive.extractall(root)
+              for name in ['easytier-core.exe', 'easytier-cli.exe']:
+                  subprocess.run([str(root / name), '--version'], cwd=root, env=os.environ | {'PATH': os.environ['SystemRoot'] + '\\System32'}, check=True, timeout=10)
+          PY
       - name: Test native UDP sockets
         run: cargo test --release --locked --target x86_64-pc-windows-msvc -p easytier --features mimalloc --lib socket::udp::tests
       - name: Test native instance configuration
