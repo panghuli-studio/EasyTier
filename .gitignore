@@ -50,5 +50,6 @@ easytier-gui/src-tauri/*.sys
 # contrib
 go.sum
 .test-env/
+.worktrees/
 
 .worktrees/
