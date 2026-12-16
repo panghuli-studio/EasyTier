@@ -56,6 +56,8 @@ Use numeric UDP STUN servers or DNS that returns their real addresses when a pro
 
 ## Lab failure evidence
 
+The native CI job pulls its pinned public base image with an isolated, empty Docker client configuration. It saves the executable archive, build commit and SHA-256 checksums before running the container scenarios, so a later lab failure does not discard a successful compilation. A binary artifact proves the build only; the native job and aggregate build check still fail when the quality scenarios fail.
+
 `quality-lab.py` records wall-clock timestamps, each awaited next hop and the queue statistics immediately before removing an impairment. Its route deadlines and acceptance checks are unchanged. Container logs trace only the Ping/Pong sampler above warning level, so failed probes can be correlated with queue removal and route-cost changes.
 
 Before deleting the lab containers, it saves their logs, peers, routes and peer-center snapshots under `quality-diagnostics/` (`QUALITY_DIAGNOSTICS` overrides the directory). Each command records its exit code or a bounded capture timeout; diagnostic command failures do not turn a failed route check into a pass. The ephemeral network secret is redacted. CI uploads this directory alongside `quality-events.json` and `quality-results.json`, including when the lab fails. Container cleanup still runs if writing evidence fails.
