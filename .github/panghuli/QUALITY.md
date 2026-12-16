@@ -40,3 +40,9 @@ Connection selection and direct-edge reporting use the same selected connection 
 `DirectConnectedPeerInfo` has optional route-cost and probe-sequence fields. The peer-center digest includes both. Receiving nodes expire a cost after 6 seconds without a new probe sequence, even if the center keeps returning a stale graph. Legacy nodes can decode the messages, but ignore quality fields. A new node falls back to measured RTT when a legacy field is absent. **Quality-aware selection requires upgrading every participating routing node and the elected center**; wire compatibility alone does not provide that guarantee.
 
 Tests cover a lossy sub-millisecond direct edge, isolated versus sustained loss, a dead link, the route margin, the minimum switch interval, recovery, insufficient and expired samples, small RTT jitter, active-flow connection selection, true RTT preservation, receiver-side expiry, and old/new protobuf messages. Network acceptance and observed limits are recorded by the consuming deployment project; no release is implied by these tests.
+
+## Lab failure evidence
+
+`quality-lab.py` records wall-clock timestamps, each awaited next hop and the queue statistics immediately before removing an impairment. Its route deadlines and acceptance checks are unchanged. Container logs trace only the Ping/Pong sampler above warning level, so failed probes can be correlated with queue removal and route-cost changes.
+
+Before deleting the lab containers, it saves their logs, peers, routes and peer-center snapshots under `quality-diagnostics/` (`QUALITY_DIAGNOSTICS` overrides the directory). Each command records its exit code or a bounded capture timeout; diagnostic command failures do not turn a failed route check into a pass. The ephemeral network secret is redacted. CI uploads this directory alongside `quality-events.json` and `quality-results.json`, including when the lab fails. Container cleanup still runs if writing evidence fails.
