@@ -41,6 +41,19 @@ Connection selection and direct-edge reporting use the same selected connection 
 
 Tests cover a lossy sub-millisecond direct edge, isolated versus sustained loss, a dead link, the route margin, the minimum switch interval, recovery, insufficient and expired samples, small RTT jitter, active-flow connection selection, true RTT preservation, receiver-side expiry, and old/new protobuf messages. Network acceptance and observed limits are recorded by the consuming deployment project; no release is implied by these tests.
 
+## Native UDP interface binding
+
+`udp_bind_device` (`--udp-bind-device`, `ET_UDP_BIND_DEVICE`, or the TOML flag below) binds native UDP STUN and hole-punch sockets to one interface, including wildcard-bound discovery sockets. This keeps mapping discovery and peer punching on the same physical path when the system also has a proxy TUN and peer public addresses change. The default empty string preserves the existing behavior. Hosts without interface binding reject a non-empty value; the current WASI socket-context ABI rejects this native setting rather than silently dropping it.
+
+```toml
+[flags]
+udp_bind_device = "en0"
+```
+
+Choose the physical interface for the host and restart the instance when changing it. This setting is independent of the connector's boolean `bind_device`. An explicit per-socket interface still takes precedence, so a manually configured loopback proxy endpoint remains on loopback. Local-only control sockets, loopback-bound sockets, subnet proxy sockets and SOCKS5 sockets keep their existing binding policy. The override applies to protected `StunProbe`, `HolePunchControl` and `HolePunchCandidate` sockets.
+
+Use numeric UDP STUN servers or DNS that returns their real addresses when a proxy uses fake IPs; interface binding does not translate those fake addresses. `tcp_stun_servers = []` selects UDP-only discovery when TCP discovery would follow a different proxy path. This flag does not bind TCP sockets or prove route quality and application connectivity; those require the deployment's public-network acceptance tests.
+
 ## Lab failure evidence
 
 `quality-lab.py` records wall-clock timestamps, each awaited next hop and the queue statistics immediately before removing an impairment. Its route deadlines and acceptance checks are unchanged. Container logs trace only the Ping/Pong sampler above warning level, so failed probes can be correlated with queue removal and route-cost changes.
