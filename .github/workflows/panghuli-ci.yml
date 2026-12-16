@@ -56,11 +56,30 @@ jobs:
           rustflags: -C link-arg=-fuse-ld=mold
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
+      - name: Pull the public lab image with an isolated Docker configuration
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/easytier-docker
+        run: |
+          install -d -m 700 "$DOCKER_CONFIG"
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          image=$(sed -n 's/^FROM //p' .github/panghuli/Dockerfile.lab)
+          timeout 120 docker pull "$image"
       - run: cargo build --release --locked -p easytier --bin easytier-core --bin easytier-cli
       - run: |
           mkdir -p target/quality-image
           cp target/release/easytier-core target/release/easytier-cli target/quality-image/
           strip target/quality-image/*
+          git rev-parse HEAD > target/quality-image/build-commit.txt
+          (cd target/quality-image && sha256sum easytier-core easytier-cli > SHA256SUMS)
+          tar -czf easytier-${{ matrix.runner }}.tar.gz -C target/quality-image easytier-core easytier-cli build-commit.txt SHA256SUMS
+      - uses: actions/upload-artifact@v5
+        with:
+          name: binaries-${{ matrix.runner }}
+          path: easytier-${{ matrix.runner }}.tar.gz
+      - name: Run the native quality scenarios
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/easytier-docker
+        run: |
           docker build -f .github/panghuli/Dockerfile.lab -t easytier-quality:ci target/quality-image
           sudo modprobe tun
           python3 .github/panghuli/quality-lab.py easytier-quality:ci --quality | tee quality-results.json
@@ -72,11 +91,6 @@ jobs:
             quality-events.json
             quality-results.json
             quality-diagnostics/
-      - run: tar -czf easytier-${{ matrix.runner }}.tar.gz -C target/quality-image easytier-core easytier-cli
-      - uses: actions/upload-artifact@v5
-        with:
-          name: binaries-${{ matrix.runner }}
-          path: easytier-${{ matrix.runner }}.tar.gz
 
   build:
     needs: native
