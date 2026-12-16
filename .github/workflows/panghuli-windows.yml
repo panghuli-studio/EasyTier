@@ -1,0 +1,117 @@
+name: Panghuli Windows candidate
+
+on:
+  pull_request:
+    branches: [feat/loss-aware-routing]
+    paths: [.github/workflows/panghuli-windows.yml]
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Full source commit to build and test
+        required: true
+        default: ed91433fc946ad8308b769e8f7d979c7ca06c1e7
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-candidate-${{ github.ref }}-${{ inputs.source_commit }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CANDIDATE_SOURCE_COMMIT: ${{ inputs.source_commit || 'ed91433fc946ad8308b769e8f7d979c7ca06c1e7' }}
+    steps:
+      - name: Require a pinned source identity
+        run: '[[ "$CANDIDATE_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.CANDIDATE_SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Verify the checked-out source
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE_COMMIT"
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ github.token }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.98.1
+          target: x86_64-pc-windows-msvc
+          rustflags: '-C target-feature=+crt-static'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: panghuli-native-windows
+      - name: Build the native programs
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p easytier --features mimalloc --bin easytier-core --bin easytier-cli
+      - name: Preserve the programs and build identity before testing
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import zipfile
+
+          root = pathlib.Path('target/x86_64-pc-windows-msvc/release')
+          files = ['easytier-core.exe', 'easytier-cli.exe']
+          runtime = sorted(pathlib.Path('easytier/third_party/x86_64').glob('*.dll')) + sorted(pathlib.Path('easytier/third_party/x86_64').glob('*.sys'))
+          for source in runtime:
+              shutil.copy2(source, root / source.name)
+              if source.suffix == '.dll':
+                  shutil.copy2(source, root / 'deps' / source.name)
+              files.append(source.name)
+          info = {
+              'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'source_tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
+              'cargo_lock_sha256': hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest(),
+              'rust': subprocess.check_output(['rustc', '--version'], text=True).strip(),
+              'protoc': subprocess.check_output(['protoc', '--version'], text=True).strip(),
+              'target': 'x86_64-pc-windows-msvc',
+              'features': ['mimalloc'],
+              'rustflags': os.environ.get('RUSTFLAGS'),
+              'profile': 'release',
+              'sha256': {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
+          }
+          with zipfile.ZipFile('candidate-windows-x64.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+              for name in files:
+                  archive.write(root / name, name)
+              archive.writestr('build-info.json', json.dumps(info, indent=2))
+          print(json.dumps(info, indent=2))
+          PY
+      - uses: actions/upload-artifact@v5
+        with:
+          name: binaries-windows-x64
+          path: candidate-windows-x64.zip
+      - name: Require a self-contained native package
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import zipfile
+
+          with tempfile.TemporaryDirectory() as directory:
+              root = pathlib.Path(directory)
+              with zipfile.ZipFile('candidate-windows-x64.zip') as archive:
+                  archive.extractall(root)
+              for name in ['easytier-core.exe', 'easytier-cli.exe']:
+                  subprocess.run([str(root / name), '--version'], cwd=root, env=os.environ | {'PATH': os.environ['SystemRoot'] + '\\System32'}, check=True, timeout=10)
+          PY
+      - name: Test native UDP sockets
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p easytier --features mimalloc --lib socket::udp::tests
+      - name: Test native instance configuration
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p easytier --features mimalloc --lib instance::config::tests
