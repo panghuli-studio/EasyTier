@@ -560,10 +560,9 @@ mod tests {
         assert!(
             timeout(Duration::from_millis(10), async {
                 loop {
-                    sender
-                        .send(ZCPacket::new_with_payload(b"queued business"))
-                        .await
-                        .unwrap();
+                    let mut packet = ZCPacket::new_with_payload(b"queued business");
+                    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                    sender.send(packet).await.unwrap();
                 }
             })
             .await
