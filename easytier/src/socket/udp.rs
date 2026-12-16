@@ -28,6 +28,16 @@ use crate::{
 
 use super::udp_src;
 
+pub(crate) const UDP_DEVICE_BINDING_SUPPORTED: bool = cfg!(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_env = "ohos"
+));
+
 #[cfg(any(feature = "wireguard", test))]
 pub(crate) type RuntimeUdpSessionSocketListener = UdpSessionSocketListener<NativeHostRuntime>;
 
@@ -177,6 +187,10 @@ impl RuntimeUdpSocketFactory {
 /// Creates a host-owned UDP socket, including any required protection, before
 /// it can be used by DNS, a route probe, or a virtual socket adapter.
 pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Result<UdpSocket> {
+    anyhow::ensure!(
+        options.context.udp_bind_device.is_none() || UDP_DEVICE_BINDING_SUPPORTED,
+        "UDP device binding is unsupported by this platform"
+    );
     let factory = RuntimeUdpSocketFactory::new();
     let bind_addr = options
         .local_addr

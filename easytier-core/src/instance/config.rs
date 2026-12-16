@@ -44,6 +44,7 @@ pub struct CoreInstanceHostConfig {
     pub host_routing: HostRoutingPolicy,
     pub force_exit_node: bool,
     pub allow_interface_bind: bool,
+    pub udp_device_binding_supported: bool,
     pub smoltcp_available: bool,
     pub requires_smoltcp: bool,
     pub icmp_failure_is_fatal: bool,
@@ -70,6 +71,7 @@ impl Default for CoreInstanceHostConfig {
             host_routing: HostRoutingPolicy::default(),
             force_exit_node: false,
             allow_interface_bind: true,
+            udp_device_binding_supported: false,
             smoltcp_available: false,
             requires_smoltcp: false,
             icmp_failure_is_fatal: false,
@@ -184,7 +186,8 @@ impl CoreInstanceConfig {
     ) -> anyhow::Result<Self> {
         let flags = host.runtime_flags(config.get_flags());
         anyhow::ensure!(
-            flags.udp_bind_device.is_empty() || host.allow_interface_bind,
+            flags.udp_bind_device.is_empty()
+                || (host.allow_interface_bind && host.udp_device_binding_supported),
             "UDP device binding is unsupported by this host"
         );
         if flags.enable_udp_fec {
@@ -448,7 +451,11 @@ mod tests {
     #[test]
     fn udp_device_binding_is_instance_scoped_and_rejected_by_unsupported_hosts() {
         let config = TomlConfig::new_from_str("[flags]\nudp_bind_device='device0'\n").unwrap();
-        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let mut host = CoreInstanceHostConfig {
+            udp_device_binding_supported: true,
+            ..Default::default()
+        };
+        let normalized = CoreInstanceConfig::from_toml_with_host(&config, &host).unwrap();
         assert_eq!(
             normalized
                 .connectivity
@@ -469,10 +476,10 @@ mod tests {
                 .udp_bind_device
                 .is_none()
         );
-        let host = CoreInstanceHostConfig {
-            allow_interface_bind: false,
-            ..Default::default()
-        };
+        host.allow_interface_bind = false;
+        assert!(CoreInstanceConfig::from_toml_with_host(&config, &host).is_err());
+        host.allow_interface_bind = true;
+        host.udp_device_binding_supported = false;
         assert!(CoreInstanceConfig::from_toml_with_host(&config, &host).is_err());
     }
 
