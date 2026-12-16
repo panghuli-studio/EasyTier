@@ -5,6 +5,7 @@ import secrets
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 image = sys.argv[1]
 quality_first = "--quality" in sys.argv[2:]
@@ -13,6 +14,7 @@ network = prefix + "-net"
 nodes = {name: prefix + "-" + name for name in ["a", "b", "hub"]}
 toolbox = "gravitl/netclient:v1.8.0@sha256:7fe0cf6ea150f7a850d123d986822dc55826a258d58365091f290a380a344816"
 events = []
+secret = secrets.token_hex(24)
 
 
 def run(*args, timeout=20):
@@ -35,11 +37,11 @@ def wait_route(target, deadline=60):
         try:
             rows = json.loads(run("docker", "exec", nodes["a"], "easytier-cli", "-o", "json", "route"))
         except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
-            events.append({"elapsed": round(time.monotonic() - start, 3), "not_ready": str(error)})
+            events.append({"ts": time.time(), "target": target, "elapsed": round(time.monotonic() - start, 3), "not_ready": str(error)})
             time.sleep(1)
             continue
         route = next((row for row in rows if row["hostname"] == nodes["b"]), None)
-        events.append({"elapsed": round(time.monotonic() - start, 3), "route": route})
+        events.append({"ts": time.time(), "target": target, "elapsed": round(time.monotonic() - start, 3), "route": route})
         if route and route["next_hop_hostname_lat_first"] == target:
             return round(time.monotonic() - start, 3)
         time.sleep(1)
@@ -49,7 +51,9 @@ def wait_route(target, deadline=60):
 def ping():
     output = tool("a", "ping", "-6", "-c", "4", "-W", "2", "fd12:8123:b00::3")
     assert "4 packets received" in output, output
-    average = float(re.search(r"= [\d.]+/([\d.]+)/", output).group(1))
+    match = re.search(r"= [\d.]+/([\d.]+)/", output)
+    assert match is not None, output
+    average = float(match.group(1))
     assert average < 80, output
     return output
 
@@ -60,7 +64,6 @@ run("docker", "image", "inspect", image)
 
 try:
     run("docker", "network", "create", "--label", "panghuli.lab=" + prefix, "--internal", "--subnet", "172.29.237.0/24", network)
-    secret = secrets.token_hex(24)
     for name, address, overlay in [
         ("hub", "172.29.237.23", "fd12:8123:b00::1/64"),
         ("b", "172.29.237.22", "fd12:8123:b00::3/64"),
@@ -70,7 +73,8 @@ try:
         if name == "a":
             peers.append("udp://172.29.237.22:11010")
         run(
-            "docker", "run", "-d", "--label", "panghuli.lab=" + prefix, "--name", nodes[name], "--network", network,
+            "docker", "run", "-d", "--env", "RUST_LOG=warn,easytier_core::peers::conn::peer_conn_ping=trace",
+            "--label", "panghuli.lab=" + prefix, "--name", nodes[name], "--network", network,
             "--ip", address, "--device", "/dev/net/tun", "--cap-add", "NET_ADMIN",
             image, "--network-name", prefix, "--network-secret", secret,
             "--ipv6", overlay, "--hostname", nodes[name], "--dev-name", "et0",
@@ -91,6 +95,7 @@ try:
     direct = next(row for row in peers if row["hostname"] == nodes["b"])
     assert direct["cost"] == "p2p" and float(direct["lat_ms"]) > 140, direct
     for node in ["a", "b"]:
+        events.append({"ts": time.time(), "remove_qdisc": node, "qdisc": json.loads(tool(node, "tc", "-s", "-j", "qdisc", "show", "dev", "eth0"))})
         tool(node, "tc", "qdisc", "del", "dev", "eth0", "root")
     direct_seconds = wait_route("DIRECT")
     loss_result = None
@@ -103,13 +108,30 @@ try:
         time.sleep(20)
         loss_ping = ping()
         for node in ["a", "b"]:
+            events.append({"ts": time.time(), "remove_qdisc": node, "qdisc": json.loads(tool(node, "tc", "-s", "-j", "qdisc", "show", "dev", "eth0"))})
             tool(node, "tc", "qdisc", "del", "dev", "eth0", "root")
         loss_result = {"relay_seconds": loss_seconds, "relay_ping": loss_ping, "recover_seconds": wait_route("DIRECT", 180)}
     print(json.dumps({"loss_result": loss_result, "relay_seconds": relay_seconds, "restored_direct_seconds": direct_seconds,
                       "relay_ping": relay_ping, "direct_ping": ping()}, indent=2))
 finally:
-    with open(os.environ.get("QUALITY_EVENTS", "quality-events.json"), "w") as output:
-        json.dump(events, output, indent=2)
-    for node in nodes.values():
-        subprocess.run(["docker", "rm", "-f", node], capture_output=True, timeout=20)
-    subprocess.run(["docker", "network", "rm", network], capture_output=True, timeout=20)
+    try:
+        with open(os.environ.get("QUALITY_EVENTS", "quality-events.json"), "w") as output:
+            json.dump(events, output, indent=2)
+        directory = Path(os.environ.get("QUALITY_DIAGNOSTICS", "quality-diagnostics"))
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, node in nodes.items():
+            evidence = {}
+            commands = {"logs": ["docker", "logs", "--timestamps", node]}
+            for command in ["peer", "route", "peer-center"]:
+                commands[command] = ["docker", "exec", node, "easytier-cli", "-o", "json", command]
+            for name_of_command, args in commands.items():
+                try:
+                    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+                    evidence[name_of_command] = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+                except subprocess.TimeoutExpired:
+                    evidence[name_of_command] = {"timeout_seconds": 15}
+            (directory / (name + ".json")).write_text(json.dumps(evidence, indent=2).replace(secret, "<redacted>"))
+    finally:
+        for node in nodes.values():
+            subprocess.run(["docker", "rm", "-f", node], capture_output=True, timeout=20)
+        subprocess.run(["docker", "network", "rm", network], capture_output=True, timeout=20)

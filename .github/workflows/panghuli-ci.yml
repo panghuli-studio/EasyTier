@@ -71,6 +71,7 @@ jobs:
           path: |
             quality-events.json
             quality-results.json
+            quality-diagnostics/
       - run: tar -czf easytier-${{ matrix.runner }}.tar.gz -C target/quality-image easytier-core easytier-cli
       - uses: actions/upload-artifact@v5
         with:
