@@ -35,10 +35,11 @@ jobs:
           rustflags: -C link-arg=-fuse-ld=mold
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
-      - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs
+      - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs easytier/src/instance/virtual_nic.rs
       - run: 'cargo test --locked -p easytier-core --lib peers::'
       - run: cargo test --locked -p easytier-proto --lib quality_wire_tests
       - run: cargo test --locked -p easytier --bin easytier-cli
+      - run: cargo test --locked -p easytier --lib self_checksum_tests
       - run: cargo clippy --locked -p easytier-core --lib
 
   native:
