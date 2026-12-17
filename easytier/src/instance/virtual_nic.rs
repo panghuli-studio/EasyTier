@@ -622,7 +622,13 @@ impl VirtualNic {
         config.up();
 
         let _g = self.config.net_ns.guard();
-        Ok(tun::create(&config)?)
+        let device = tun::create(&config)?;
+        #[cfg(all(target_os = "macos", not(feature = "macos-ne")))]
+        {
+            // tun-easytier seeds an IPv4 alias even when the instance only configures IPv6.
+            self.ifcfg.remove_ip(&device.tun_name()?, None).await?;
+        }
+        Ok(device)
     }
 
     #[cfg(any(mobile, all(test, unix)))]
