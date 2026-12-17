@@ -46,6 +46,35 @@ use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
+fn complete_ipv6_self_checksum(bytes: &mut [u8], local: Option<Ipv6Addr>) -> bool {
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv6Packet, TcpPacket, UdpPacket};
+
+    let Some(local) = local else { return false };
+    let Ok(mut ip) = Ipv6Packet::new_checked(bytes) else {
+        return false;
+    };
+    if ip.version() != 6 || ip.src_addr() != local || ip.dst_addr() != local {
+        return false;
+    }
+    let address = IpAddress::Ipv6(local);
+    match ip.next_header() {
+        IpProtocol::Tcp => {
+            let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) else {
+                return false;
+            };
+            tcp.fill_checksum(&address, &address);
+        }
+        IpProtocol::Udp => {
+            let Ok(mut udp) = UdpPacket::new_checked(ip.payload_mut()) else {
+                return false;
+            };
+            udp.fill_checksum(&address, &address);
+        }
+        _ => return false,
+    }
+    true
+}
+
 pin_project! {
     pub struct TunStream {
         #[pin]
@@ -1205,9 +1234,17 @@ impl NicCtx {
         Ok(())
     }
 
-    async fn do_forward_nic_to_peers(ret: ZCPacket, packet_plane: &CorePacketPlane) {
+    async fn do_forward_nic_to_peers(
+        mut ret: ZCPacket,
+        packet_plane: &CorePacketPlane,
+        local_ipv6: Option<Ipv6Addr>,
+    ) {
         if ret.payload().is_empty() {
             return;
+        }
+        if cfg!(target_os = "macos") {
+            // macOS exports self-addressed utun traffic with only a partial L4 checksum.
+            complete_ipv6_self_checksum(ret.mut_payload(), local_ipv6);
         }
         tracing::trace!(
             ?ret,
@@ -1227,6 +1264,7 @@ impl NicCtx {
     ) -> Result<(), Error> {
         // read from nic and write to corresponding tunnel
         let packet_plane = self.packet_plane.clone();
+        let global_ctx = self.global_ctx.clone();
         let close_notifier = self.close_notifier.clone();
         self.tasks.spawn(async move {
             while let Some(ret) = stream.next().await {
@@ -1234,7 +1272,12 @@ impl NicCtx {
                     tracing::error!("read from nic failed: {:?}", ret);
                     break;
                 }
-                Self::do_forward_nic_to_peers(ret.unwrap(), packet_plane.as_ref()).await;
+                Self::do_forward_nic_to_peers(
+                    ret.unwrap(),
+                    packet_plane.as_ref(),
+                    global_ctx.get_ipv6().map(|ip| ip.address()),
+                )
+                .await;
             }
             close_notifier.notify_one();
             tracing::error!("nic closed when recving from it");
@@ -2021,5 +2064,95 @@ mod tests {
         //     let tmp = EthernetPacket::new(tmp.get_bytes());
         //     println!("ret: {:?}", tmp.unwrap());
         // }
+    }
+}
+
+#[cfg(test)]
+mod self_checksum_tests {
+    use super::complete_ipv6_self_checksum;
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv6Packet, TcpPacket, UdpPacket};
+    use std::net::Ipv6Addr;
+
+    fn packet(protocol: IpProtocol) -> (Vec<u8>, Ipv6Addr) {
+        let local: Ipv6Addr = "fd77:244::6".parse().unwrap();
+        let mut bytes = vec![0u8; 84];
+        let mut ip = Ipv6Packet::new_unchecked(&mut bytes);
+        ip.set_version(6);
+        ip.set_payload_len(44);
+        ip.set_next_header(protocol);
+        ip.set_hop_limit(64);
+        ip.set_src_addr(local);
+        ip.set_dst_addr(local);
+        (bytes, local)
+    }
+
+    #[test]
+    fn tcp_self_checksum_covers_handshake_data_and_close() {
+        for flags in [
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let (mut bytes, local) = packet(IpProtocol::Tcp);
+            let address = IpAddress::Ipv6(local);
+            let mut tcp = TcpPacket::new_unchecked(&mut bytes[40..]);
+            tcp.set_header_len(20);
+            tcp.set_src_port(54543);
+            tcp.set_dst_port(51825);
+            tcp.set_syn(flags.0);
+            tcp.set_ack(flags.1);
+            tcp.set_fin(flags.2);
+            tcp.set_checksum(0xffb5);
+            assert!(!tcp.verify_checksum(&address, &address));
+            assert!(complete_ipv6_self_checksum(&mut bytes, Some(local)));
+            assert!(
+                TcpPacket::new_checked(&bytes[40..])
+                    .unwrap()
+                    .verify_checksum(&address, &address)
+            );
+        }
+    }
+
+    #[test]
+    fn udp_self_checksum_is_completed() {
+        let (mut bytes, local) = packet(IpProtocol::Udp);
+        let mut udp = UdpPacket::new_unchecked(&mut bytes[40..]);
+        udp.set_len(44);
+        udp.set_src_port(54543);
+        udp.set_dst_port(51825);
+        udp.set_checksum(0xffb5);
+        assert!(complete_ipv6_self_checksum(&mut bytes, Some(local)));
+        assert!(
+            UdpPacket::new_checked(&bytes[40..])
+                .unwrap()
+                .verify_checksum(&local.into(), &local.into())
+        );
+    }
+
+    #[test]
+    fn remote_inbound_and_other_protocols_are_unchanged() {
+        for protocol in [IpProtocol::Tcp, IpProtocol::Icmpv6, IpProtocol::Ipv6Frag] {
+            let (mut bytes, local) = packet(protocol);
+            if protocol == IpProtocol::Tcp {
+                Ipv6Packet::new_unchecked(&mut bytes).set_src_addr("fd77:244::7".parse().unwrap());
+            }
+            let original = bytes.clone();
+            assert!(!complete_ipv6_self_checksum(&mut bytes, Some(local)));
+            assert_eq!(bytes, original);
+        }
+    }
+
+    #[test]
+    fn missing_local_address_and_truncated_packets_are_unchanged() {
+        let (bytes, local) = packet(IpProtocol::Tcp);
+        for len in [0, 20, 39, 40, 59, 83] {
+            let mut short = bytes[..len].to_vec();
+            let original = short.clone();
+            assert!(!complete_ipv6_self_checksum(&mut short, Some(local)));
+            assert_eq!(short, original);
+        }
+        let mut no_local = bytes.clone();
+        assert!(!complete_ipv6_self_checksum(&mut no_local, None));
+        assert_eq!(no_local, bytes);
     }
 }
