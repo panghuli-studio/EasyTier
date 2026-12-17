@@ -114,6 +114,8 @@ jobs:
         with:
           toolchain: 1.98.1
           target: ${{ matrix.target }}
+          # The action's v1 default is -D warnings, which turns existing macOS-only lints into errors.
+          rustflags: ''
       - uses: Swatinem/rust-cache@v2
       - name: Require the native architecture
         run: test "$(uname -m)" = "${MATRIX_TARGET%%-*}" || test "$(uname -m)/${MATRIX_TARGET%%-*}" = arm64/aarch64
