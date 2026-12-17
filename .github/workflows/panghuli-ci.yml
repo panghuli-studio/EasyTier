@@ -131,6 +131,8 @@ jobs:
         run: |
           target/quality-image/easytier-core --version
           target/quality-image/easytier-cli --version
+      - name: Check a fresh TUN carries only the requested addresses
+        run: sudo python3 .github/panghuli/mac-tun-check.py target/quality-image/easytier-core
       - uses: actions/upload-artifact@v5
         with:
           name: binaries-${{ matrix.target }}
