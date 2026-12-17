@@ -2,6 +2,7 @@
 """Check the addresses a fresh macOS TUN carries, run as root on a disposable host."""
 
 import os
+import platform
 import re
 import secrets
 import subprocess
@@ -76,7 +77,7 @@ def run(core: Path, name: str) -> None:
 
 
 def main() -> None:
-    if os.geteuid() != 0 or sys.platform != "darwin" or len(sys.argv) != 2:
+    if os.geteuid() != 0 or platform.system() != "Darwin" or len(sys.argv) != 2:
         raise SystemExit("usage: sudo mac-tun-check.py <easytier-core>")
     for name in CASES:
         run(Path(sys.argv[1]), name)
