@@ -38,6 +38,58 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn network_name(&self) -> String;
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    fn latency_first(&self) -> bool {
+        false
+    }
+}
+
+enum CenterWait<T> {
+    Completed(T),
+    Changed,
+    TimedOut,
+}
+
+async fn watch_center<T, F, C, CF>(
+    center: PeerId,
+    current_center: C,
+    operation: F,
+    deadline: Duration,
+) -> CenterWait<T>
+where
+    F: Future<Output = T>,
+    C: Fn() -> CF,
+    CF: Future<Output = Option<PeerId>>,
+{
+    tokio::pin!(operation);
+    let timer = crate::foundation::time::sleep(deadline);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            value = &mut operation => return CenterWait::Completed(value),
+            _ = &mut timer => return CenterWait::TimedOut,
+            _ = crate::foundation::time::sleep(Duration::from_millis(250)) => {
+                if current_center().await != Some(center) {
+                    return CenterWait::Changed;
+                }
+            }
+        }
+    }
+}
+
+fn retry_delay_ms(latency_first: bool, failures: u32) -> u32 {
+    if latency_first {
+        1000 * (1 << failures.saturating_sub(1).min(2))
+    } else {
+        3000
+    }
+}
+
+fn rpc_controller(latency_first: bool) -> BaseController {
+    let mut controller = BaseController::default();
+    if latency_first {
+        controller.timeout_ms = 1000;
+    }
+    controller
 }
 
 struct PeerCenterBase {
@@ -108,6 +160,9 @@ impl PeerCenterBase {
                     center_peer: AtomicCell::new(PeerId::default()),
                     job_ctx,
                 });
+                let latency_first = peer_mgr.latency_first();
+                let mut failures = 0u32;
+                let mut previous_center = None;
                 loop {
                     let Some(center_peer) = Self::select_center_peer(&peer_mgr).await else {
                         tracing::trace!("no center peer found, sleep 1 second");
@@ -119,28 +174,66 @@ impl PeerCenterBase {
                         return;
                     };
 
+                    if previous_center != Some(center_peer) {
+                        failures = 0;
+                        previous_center = Some(center_peer);
+                    }
                     ctx.center_peer.store(center_peer);
                     tracing::trace!(?center_peer, "run periodic job");
-                    let _g = lock.lock().await;
-                    let stub = rpc_mgr
-                        .rpc_client()
-                        .scoped_client::<PeerCenterRpcClientFactory<BaseController>>(
-                            my_peer_id,
-                            center_peer,
-                            peer_mgr.network_name(),
-                        );
-                    let ret = job_fn(stub, ctx.clone()).await;
-                    drop(_g);
-
-                    let Ok(sleep_time_ms) = ret else {
-                        tracing::error!("periodic job to center server rpc failed: {:?}", ret);
-                        crate::foundation::time::sleep(Duration::from_secs(3)).await;
-                        continue;
+                    let operation = async {
+                        let _g = lock.lock().await;
+                        let stub = rpc_mgr
+                            .rpc_client()
+                            .scoped_client::<PeerCenterRpcClientFactory<BaseController>>(
+                                my_peer_id,
+                                center_peer,
+                                peer_mgr.network_name(),
+                            );
+                        job_fn(stub, ctx.clone()).await
                     };
-
-                    if sleep_time_ms > 0 {
-                        crate::foundation::time::sleep(Duration::from_millis(sleep_time_ms as u64))
-                            .await;
+                    let result = if latency_first {
+                        watch_center(
+                            center_peer,
+                            || Self::select_center_peer(&peer_mgr),
+                            operation,
+                            Duration::from_millis(1500),
+                        )
+                        .await
+                    } else {
+                        CenterWait::Completed(operation.await)
+                    };
+                    let sleep_time_ms = match result {
+                        CenterWait::Changed => continue,
+                        CenterWait::Completed(Ok(delay)) => {
+                            failures = 0;
+                            delay
+                        }
+                        CenterWait::Completed(Err(error)) => {
+                            tracing::error!(?center_peer, ?error, "periodic center job failed");
+                            failures = failures.saturating_add(1);
+                            retry_delay_ms(latency_first, failures)
+                        }
+                        CenterWait::TimedOut => {
+                            tracing::warn!(
+                                ?center_peer,
+                                "periodic center job exceeded its deadline"
+                            );
+                            failures = failures.saturating_add(1);
+                            retry_delay_ms(latency_first, failures)
+                        }
+                    };
+                    let sleep =
+                        crate::foundation::time::sleep(Duration::from_millis(sleep_time_ms as u64));
+                    if latency_first {
+                        let _ = watch_center(
+                            center_peer,
+                            || Self::select_center_peer(&peer_mgr),
+                            sleep,
+                            Duration::from_millis(sleep_time_ms as u64 + 1),
+                        )
+                        .await;
+                    } else {
+                        sleep.await;
                     }
                 }
             }
@@ -238,16 +331,23 @@ impl PeerCenterInstance {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            latency_first: bool,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            latency_first: self.peer_mgr.latency_first(),
         });
 
         self.client
             .init_periodic_job(ctx, |client, ctx| async move {
+                let poll_interval_ms = if ctx.job_ctx.latency_first {
+                    1000
+                } else {
+                    15000
+                };
                 if ctx
                     .job_ctx
                     .global_peer_map_update_time
@@ -261,7 +361,7 @@ impl PeerCenterInstance {
 
                 let ret = client
                     .get_global_peer_map(
-                        BaseController::default(),
+                        rpc_controller(ctx.job_ctx.latency_first),
                         GetGlobalPeerMapRequest {
                             digest: ctx.job_ctx.global_peer_map_digest.load(),
                         },
@@ -273,12 +373,15 @@ impl PeerCenterInstance {
                         "get global info from center server got error result: {:?}",
                         ret
                     );
+                    if ctx.job_ctx.latency_first {
+                        return Err(ret.unwrap_err());
+                    }
                     return Ok(10000);
                 };
 
                 if resp == GetGlobalPeerMapResponse::default() {
                     // digest match, no need to update
-                    return Ok(15000);
+                    return Ok(poll_interval_ms);
                 }
 
                 tracing::info!(
@@ -297,7 +400,7 @@ impl PeerCenterInstance {
                     .global_peer_map_update_time
                     .store(Instant::now());
 
-                Ok(15000)
+                Ok(poll_interval_ms)
             })
             .await;
     }
@@ -309,12 +412,14 @@ impl PeerCenterInstance {
 
             last_center_peer: AtomicCell<PeerId>,
             last_report_time: AtomicCell<Instant>,
+            latency_first: bool,
         }
         let ctx = Arc::new(Ctx {
             peer_mgr: self.peer_mgr.clone(),
             last_report_peers: Mutex::new(BTreeSet::new()),
             last_center_peer: AtomicCell::new(PeerId::default()),
             last_report_time: AtomicCell::new(Instant::now()),
+            latency_first: self.peer_mgr.latency_first(),
         });
 
         self.client
@@ -323,21 +428,23 @@ impl PeerCenterInstance {
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
                 let peer_list = peers.direct_peers.keys().copied().collect();
                 let job_ctx = &ctx.job_ctx;
+                let report_interval = if job_ctx.latency_first { 1 } else { 60 };
+                let poll_interval_ms = if job_ctx.latency_first { 1000 } else { 5000 };
 
                 // only report when:
                 // 1. center peer changed
-                // 2. last report time is more than 60 seconds
+                // 2. the report interval has elapsed
                 // 3. peers changed
                 if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
-                    && job_ctx.last_report_time.load().elapsed().as_secs() < 60
+                    && job_ctx.last_report_time.load().elapsed().as_secs() < report_interval
                     && *job_ctx.last_report_peers.lock().await == peer_list
                 {
-                    return Ok(5000);
+                    return Ok(poll_interval_ms);
                 }
 
                 let ret = client
                     .report_peers(
-                        BaseController::default(),
+                        rpc_controller(ctx.job_ctx.latency_first),
                         ReportPeersRequest {
                             my_peer_id: my_node_id,
                             peer_infos: Some(peers),
@@ -351,9 +458,12 @@ impl PeerCenterInstance {
                     ctx.job_ctx.last_report_time.store(Instant::now());
                 } else {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
+                    if job_ctx.latency_first {
+                        return Err(ret.unwrap_err());
+                    }
                 }
 
-                Ok(5000)
+                Ok(poll_interval_ms)
             })
             .await;
     }
@@ -416,5 +526,67 @@ impl PeerCenterInstance {
             ),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_center_is_bounded_and_center_change_interrupts_backoff() {
+        let center = Arc::new(AtomicU32::new(1));
+        let result = watch_center(
+            1,
+            || std::future::ready(Some(center.load(Ordering::Relaxed))),
+            std::future::pending::<()>(),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(matches!(result, CenterWait::TimedOut));
+        let began = tokio::time::Instant::now();
+        let changed = center.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            changed.store(2, Ordering::Relaxed);
+        });
+        let result = watch_center(
+            1,
+            || std::future::ready(Some(center.load(Ordering::Relaxed))),
+            crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms(true, 8) as u64)),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(result, CenterWait::Changed));
+        assert!(began.elapsed() <= Duration::from_millis(250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_job_completes_and_consecutive_failures_have_bounded_backoff() {
+        assert!(matches!(
+            watch_center(
+                1,
+                || std::future::ready(Some(1)),
+                async { 17 },
+                Duration::from_secs(1)
+            )
+            .await,
+            CenterWait::Completed(17)
+        ));
+        let start = tokio::time::Instant::now();
+        for failures in 1..=5 {
+            crate::foundation::time::sleep(Duration::from_millis(
+                retry_delay_ms(true, failures) as u64
+            ))
+            .await;
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+        assert_eq!(rpc_controller(true).timeout_ms, 1000);
+        assert_eq!(
+            rpc_controller(false).timeout_ms,
+            BaseController::default().timeout_ms
+        );
+        assert_eq!(retry_delay_ms(false, 20), 3000);
     }
 }

@@ -1919,6 +1919,10 @@ impl PeerManagerCore {
 
 #[async_trait::async_trait]
 impl PeerCenterPeerManagerTrait for PeerManagerCore {
+    fn latency_first(&self) -> bool {
+        self.context.packet_policy().latency_first
+    }
+
     async fn list_peers(&self) -> PeerInfoForGlobalMap {
         direct_peer_info(&[
             self.get_peer_map(),
