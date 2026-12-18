@@ -6,6 +6,7 @@ Base: upstream `v2.7.1` (`0d9c52b169dc2112687ddefcf571cd01d383193c`, prerelease)
 |---|---|---|---|---|
 | Keep latency-first measurements and cost distribution fresh | Idle direct alternatives and unchanged peer sets otherwise retain stale costs | [#1](https://github.com/panghuli-studio/EasyTier/pull/1) | No upstream submission; this changes the latency-first sampling policy | Fork only |
 | Focused native CI and a three-node IPv6 route-quality regression | Verify actual relay forwarding and recovery on Linux amd64 and arm64 | [#1](https://github.com/panghuli-studio/EasyTier/pull/1) | Not applicable | Fork only |
+| Daily upstream watch workflow (`panghuli-upstream-watch.yml`) | Fast-forward `main` mirror, sync upstream tags, trial-merge against `dev`, and track updates in an `upstream-update` issue | [#15](https://github.com/panghuli-studio/EasyTier/pull/15) | Not applicable | Fork only |
 
 Foreign networks keep the upstream default sampling schedule; the parent network does not opt tenants into this policy. `p2p_only` disables latency-first sampling as it disables latency-first forwarding.
 
