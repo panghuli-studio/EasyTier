@@ -1,0 +1,164 @@
+# Upstream release & commit tracking workflow (fork-maintenance standard).
+name: panghuli upstream watch
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Upstream branch to compare against dev (defaults to UPSTREAM_BRANCH)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: read
+
+env:
+  UPSTREAM_REPO: EasyTier/EasyTier
+  UPSTREAM_BRANCH: ${{ inputs.branch || 'main' }}
+  MIRROR_BRANCH: main
+  TAG_MATCH: "v[0-9]*"
+  SUFFIX: "-panghuli"
+  WORKFLOW_PREFIX: "panghuli-"
+  DEP_FILES: "Cargo.toml Cargo.lock"
+  FORKED_DEPS: ""
+  LABEL: upstream-update
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Sync mirror and compare with dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          up="upstream/${UPSTREAM_BRANCH}"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --quiet --no-tags upstream "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/${up}"
+          git fetch --quiet --no-tags upstream "+refs/tags/*:refs/tags/upstream/*"
+          git fetch --quiet origin "+refs/heads/${MIRROR_BRANCH}:refs/remotes/origin/${MIRROR_BRANCH}"
+          gh label create "$LABEL" --color 0E8A16 --description "Upstream has changes not in dev" --force >/dev/null
+
+          if [ -z "$INPUT_BRANCH" ]; then
+            if ! git merge-base --is-ancestor "origin/${MIRROR_BRANCH}" "$up"; then
+              echo "::error::origin/${MIRROR_BRANCH} has commits ${up} lacks; not syncing"
+              exit 1
+            fi
+            if [ "$(git rev-parse "origin/${MIRROR_BRANCH}")" != "$(git rev-parse "$up")" ]; then
+              git push origin "refs/remotes/${up}:refs/heads/${MIRROR_BRANCH}"
+            fi
+          fi
+
+          remote_tags=$(git ls-remote --tags --refs origin | sed 's#.*refs/tags/##')
+          specs=()
+          for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/tags/upstream/); do
+            case "$ref" in *"${SUFFIX}."*) continue ;; esac
+            case "$ref" in $TAG_MATCH) ;; *) continue ;; esac
+            grep -qxF "$ref" <<<"$remote_tags" || specs+=("refs/tags/upstream/${ref}:refs/tags/${ref}")
+          done
+          if [ "${#specs[@]}" -gt 0 ]; then git push --quiet origin "${specs[@]}"; fi
+
+          head=$(git rev-parse "$up")
+          count=$(git rev-list --count "HEAD..${up}")
+          if [ "$count" -eq 0 ]; then
+            echo "dev already contains ${up} (${head})"
+            exit 0
+          fi
+          existing=$(gh issue list --state open --label "$LABEL" --json number,body --jq '.[0] // empty')
+          if [ -n "$existing" ] && grep -q "upstream-head: ${head}" <<<"$existing"; then
+            echo "issue already describes ${head}"
+            exit 0
+          fi
+
+          base=$(git merge-base HEAD "$up")
+          ours=$(git describe --tags --abbrev=0 --match "$TAG_MATCH" --exclude "*${SUFFIX}.*" HEAD 2>/dev/null || echo "unknown")
+          latest=$(gh release view -R "$UPSTREAM_REPO" --json tagName --jq .tagName 2>/dev/null || echo "no release")
+          new_tags=$(git for-each-ref --merged "$up" --no-merged HEAD --sort=-creatordate \
+            --format='%(refname:strip=3)' refs/tags/upstream/ | grep -v -- "${SUFFIX}\." || true)
+
+          git -c user.name=ci -c user.email=ci@localhost merge --no-commit --no-ff "$up" >/dev/null 2>&1 || true
+          conflicts=$(git diff --name-only --diff-filter=U)
+          git merge --abort >/dev/null 2>&1 || git reset --hard --quiet HEAD
+
+          our_commits=$(git log --no-merges --format='- `%h` %s' "${up}..HEAD")
+          overlap=$(comm -12 \
+            <(git diff --name-only "${base}..HEAD" | sort) \
+            <(git diff --name-only "${base}..${up}" | sort) || true)
+
+          known=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" --paginate --jq '.workflows[].path')
+          new_workflows=$(git ls-tree --name-only "$up" .github/workflows/ \
+            | grep -v "/${WORKFLOW_PREFIX}" | grep -vxF "$known" || true)
+
+          dep_changes=""
+          for dep in $FORKED_DEPS; do
+            if git diff "${base}..${up}" -- $DEP_FILES | grep -q "^[-+].*${dep}"; then
+              dep_changes+="- \`${dep}\`: upstream changed version; rebase forked dep and re-tag."$'\n'
+            fi
+          done
+
+          list() { if [ -n "$1" ]; then sed 's/^/- `/; s/$/`/' <<<"$1"; else echo "none"; fi; }
+          {
+            echo "Upstream \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` is ahead of \`dev\` by **${count}** commits."
+            echo "Latest upstream release: **${latest}**; \`dev\` is currently based on **${ours}**."
+            echo
+            echo "- Upstream HEAD: [\`${head:0:9}\`](https://github.com/${UPSTREAM_REPO}/commit/${head})"
+            echo "- Full diff: https://github.com/${UPSTREAM_REPO}/compare/${base}...${head}"
+            echo "- Diffstat: $(git diff --shortstat "${base}..${up}")"
+            echo
+            echo "## New upstream tags"
+            echo
+            if [ -n "$new_tags" ]; then sed 's/^/- /' <<<"$new_tags"; else echo "none"; fi
+            echo
+            echo "## Merge preflight"
+            echo
+            if [ -n "$conflicts" ]; then echo "Trial merge has **conflicts**:"; echo; list "$conflicts"; else echo "Trial merge is clean."; fi
+            echo
+            echo "Files modified by both upstream and our patches (review against \`.github/panghuli/PATCHES.md\`):"
+            echo
+            list "$overlap"
+            if [ -n "$new_workflows" ]; then
+              echo
+              echo "New upstream workflows (disable in Actions settings before merging into \`dev\`):"
+              echo
+              list "$new_workflows"
+            fi
+            if [ -n "$dep_changes" ]; then
+              echo
+              echo "## Forked dependencies"
+              echo
+              printf '%s' "$dep_changes"
+            fi
+            echo
+            echo "## Fork-only commits on dev"
+            echo
+            if [ -n "$our_commits" ]; then echo "$our_commits"; else echo "none"; fi
+            echo
+            echo "## New upstream commits"
+            echo
+            git log --no-merges --date=short \
+              --format="- [\`%h\`](https://github.com/${UPSTREAM_REPO}/commit/%H) %s (%an, %ad)" \
+              "HEAD..${up}" | head -150
+            if [ "$count" -gt 150 ]; then echo; echo "(showing first 150 commits; see full diff above)"; fi
+            echo
+            echo "## How to sync"
+            echo
+            echo "Branch \`sync/upstream-<version>\` from \`dev\`, merge the upstream release tag, open a PR to \`dev\`, and merge with a merge commit (do not squash)."
+            echo
+            echo "<!-- upstream-head: ${head} -->"
+          } > body.md
+
+          title="Upstream update: ${latest} (${count} commits ahead of dev, ${head:0:9})"
+          if [ -n "$existing" ]; then
+            gh issue edit "$(jq -r .number <<<"$existing")" --title "$title" --body-file body.md
+          else
+            gh issue create --label "$LABEL" --title "$title" --body-file body.md
+          fi
