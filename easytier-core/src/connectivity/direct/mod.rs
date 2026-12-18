@@ -324,6 +324,7 @@ where
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
+        let path_policy = data.peer_manager.path_policy();
         let now = Instant::now();
         data.peer_manager
             .get_route()
@@ -345,6 +346,7 @@ where
                     policy.need_p2p,
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
+                    && !path_policy.forbids_direct(&route.hostname)
                     && (static_allowed || dynamic_allowed)
                     && !data.peer_manager.has_directly_connected_conn(route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)

@@ -2,7 +2,7 @@ name: Panghuli validation
 
 on:
   pull_request:
-    branches: [dev]
+    branches: [dev, feat/loss-aware-routing]
   workflow_dispatch:
 
 permissions:
@@ -35,8 +35,11 @@ jobs:
           rustflags: -C link-arg=-fuse-ld=mold
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
-      - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs
+      - run: rustfmt --check --edition 2024 easytier-core/src/peers/conn/peer_conn.rs easytier-core/src/peers/peer_center/instance.rs easytier-core/src/peers/peer_manager.rs easytier/src/instance/virtual_nic.rs
       - run: 'cargo test --locked -p easytier-core --lib peers::'
+      - run: cargo test --locked -p easytier-proto --lib quality_wire_tests
+      - run: cargo test --locked -p easytier --bin easytier-cli
+      - run: cargo test --locked -p easytier --lib self_checksum_tests
       - run: cargo clippy --locked -p easytier-core --lib
 
   native:
@@ -54,14 +57,33 @@ jobs:
           rustflags: -C link-arg=-fuse-ld=mold
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler mold libclang-dev
       - uses: Swatinem/rust-cache@v2
+      - name: Pull the public lab image with an isolated Docker configuration
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/easytier-docker
+        run: |
+          install -d -m 700 "$DOCKER_CONFIG"
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          image=$(sed -n 's/^FROM //p' .github/panghuli/Dockerfile.lab)
+          timeout 120 docker pull "$image"
       - run: cargo build --release --locked -p easytier --bin easytier-core --bin easytier-cli
       - run: |
           mkdir -p target/quality-image
           cp target/release/easytier-core target/release/easytier-cli target/quality-image/
           strip target/quality-image/*
+          git rev-parse HEAD > target/quality-image/build-commit.txt
+          (cd target/quality-image && sha256sum easytier-core easytier-cli > SHA256SUMS)
+          tar -czf easytier-${{ matrix.runner }}.tar.gz -C target/quality-image easytier-core easytier-cli build-commit.txt SHA256SUMS
+      - uses: actions/upload-artifact@v5
+        with:
+          name: binaries-${{ matrix.runner }}
+          path: easytier-${{ matrix.runner }}.tar.gz
+      - name: Run the native quality scenarios
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/easytier-docker
+        run: |
           docker build -f .github/panghuli/Dockerfile.lab -t easytier-quality:ci target/quality-image
           sudo modprobe tun
-          python3 .github/panghuli/quality-lab.py easytier-quality:ci | tee quality-results.json
+          python3 .github/panghuli/quality-lab.py easytier-quality:ci --quality | tee quality-results.json
       - uses: actions/upload-artifact@v5
         if: always()
         with:
@@ -69,15 +91,57 @@ jobs:
           path: |
             quality-events.json
             quality-results.json
-      - run: tar -czf easytier-${{ matrix.runner }}.tar.gz -C target/quality-image easytier-core easytier-cli
+            quality-diagnostics/
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ github.token }}
+      # setup-rust-toolchain runs `brew install bash` on macOS; Intel has no bottles, so it
+      # compiles bash and its libraries from ftp.gnu.org and fails whenever that mirror stalls.
+      - name: Install the pinned Rust toolchain with the preinstalled rustup
+        run: rustup toolchain install 1.98.1 --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Require the native architecture
+        run: test "$(uname -m)" = "${MATRIX_TARGET%%-*}" || test "$(uname -m)/${MATRIX_TARGET%%-*}" = arm64/aarch64
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p easytier --bin easytier-core --bin easytier-cli
+      - run: |
+          mkdir -p target/quality-image
+          cp target/${{ matrix.target }}/release/easytier-core target/${{ matrix.target }}/release/easytier-cli target/quality-image/
+          strip target/quality-image/*
+          git rev-parse HEAD > target/quality-image/build-commit.txt
+          (cd target/quality-image && shasum -a 256 easytier-core easytier-cli > SHA256SUMS)
+          tar -czf easytier-${{ matrix.target }}.tar.gz -C target/quality-image easytier-core easytier-cli build-commit.txt SHA256SUMS
+      - name: Verify both native programs start
+        run: |
+          target/quality-image/easytier-core --version
+          target/quality-image/easytier-cli --version
+      - name: Check a fresh TUN carries only the requested addresses
+        run: sudo python3 .github/panghuli/mac-tun-check.py target/quality-image/easytier-core
       - uses: actions/upload-artifact@v5
         with:
-          name: binaries-${{ matrix.runner }}
-          path: easytier-${{ matrix.runner }}.tar.gz
+          name: binaries-${{ matrix.target }}
+          path: easytier-${{ matrix.target }}.tar.gz
 
   build:
-    needs: native
+    needs: [native, macos]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - run: test '${{ needs.native.result }}' = success
+      - run: test '${{ needs.macos.result }}' = success
