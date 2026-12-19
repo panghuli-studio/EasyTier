@@ -48,24 +48,35 @@ jobs:
           git fetch --quiet origin "+refs/heads/${MIRROR_BRANCH}:refs/remotes/origin/${MIRROR_BRANCH}"
           gh label create "$LABEL" --color 0E8A16 --description "Upstream has changes not in dev" --force >/dev/null
 
+          sync_warnings=""
           if [ -z "$INPUT_BRANCH" ]; then
             if ! git merge-base --is-ancestor "origin/${MIRROR_BRANCH}" "$up"; then
               echo "::error::origin/${MIRROR_BRANCH} has commits ${up} lacks; not syncing"
               exit 1
             fi
             if [ "$(git rev-parse "origin/${MIRROR_BRANCH}")" != "$(git rev-parse "$up")" ]; then
-              git push origin "refs/remotes/${up}:refs/heads/${MIRROR_BRANCH}"
+              if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch="${MIRROR_BRANCH}" >/dev/null 2>&1; then
+                if ! git push origin "refs/remotes/${up}:refs/heads/${MIRROR_BRANCH}"; then
+                  sync_warnings+="- Mirror branch \`${MIRROR_BRANCH}\` could not be fast-forwarded by \`GITHUB_TOKEN\` (likely touches \`.github/workflows/\`). Sync via \`gh repo sync\` or local SSH."$'\n'
+                fi
+              fi
             fi
           fi
 
           remote_tags=$(git ls-remote --tags --refs origin | sed 's#.*refs/tags/##')
-          specs=()
+          failed_tags=()
           for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/tags/upstream/); do
             case "$ref" in *"${SUFFIX}."*) continue ;; esac
             case "$ref" in $TAG_MATCH) ;; *) continue ;; esac
-            grep -qxF "$ref" <<<"$remote_tags" || specs+=("refs/tags/upstream/${ref}:refs/tags/${ref}")
+            if ! grep -qxF "$ref" <<<"$remote_tags"; then
+              if ! git push --quiet origin "refs/tags/upstream/${ref}:refs/tags/${ref}" 2>/dev/null; then
+                failed_tags+=("$ref")
+              fi
+            fi
           done
-          if [ "${#specs[@]}" -gt 0 ]; then git push --quiet origin "${specs[@]}"; fi
+          if [ "${#failed_tags[@]}" -gt 0 ]; then
+            sync_warnings+="- Some upstream tags could not be pushed by \`GITHUB_TOKEN\` (likely touch \`.github/workflows/\`): \`${failed_tags[*]}\`. Push them locally via SSH."$'\n'
+          fi
 
           head=$(git rev-parse "$up")
           count=$(git rev-list --count "HEAD..${up}")
@@ -136,6 +147,12 @@ jobs:
               echo "## Forked dependencies"
               echo
               printf '%s' "$dep_changes"
+            fi
+            if [ -n "$sync_warnings" ]; then
+              echo
+              echo "## Sync warnings"
+              echo
+              printf '%s' "$sync_warnings"
             fi
             echo
             echo "## Fork-only commits on dev"
