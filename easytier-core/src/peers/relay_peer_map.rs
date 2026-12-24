@@ -552,7 +552,7 @@ impl RelayPeerMap {
                 remote_static,
                 msg2_pb.protected_session,
             )
-            .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
+            .map_err(|e| Error::RouteError(Some(format!("{e:#}"))))?;
 
         Ok(self
             .peer_session_store
