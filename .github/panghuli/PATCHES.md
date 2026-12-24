@@ -1,6 +1,6 @@
 # Fork patches
 
-Base: upstream `v2.7.1` (`0d9c52b169dc2112687ddefcf571cd01d383193c`, prerelease).
+Base: upstream `v2.7.2` (`2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c`).
 
 | Patch | Reason | Fork PR | Upstream | Status |
 |---|---|---|---|---|
